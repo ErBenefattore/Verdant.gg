@@ -1,0 +1,86 @@
+{
+  "name": "verdant-gg",
+  "version": "1.0.0-beta.1",
+  "description": "Verdant.gg — Lightweight Material Design 3 League of Legends real-time draft, rune, summoner & dynamic itemization coach with LAN mobile second-screen companion",
+  "author": "ErBenefattore",
+  "license": "MIT",
+  "homepage": "https://github.com/ErBenefattore/Verdant.gg",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ErBenefattore/Verdant.gg.git"
+  },
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "dev": "concurrently -k \"npm run dev:renderer\" \"npm run build:main:watch\" \"wait-on http://127.0.0.1:5173 dist-electron/electron/main.js && electron .\"",
+    "dev:renderer": "vite",
+    "build:main": "tsc -p tsconfig.main.json",
+    "build:main:watch": "tsc -p tsconfig.main.json --watch --preserveWatchOutput",
+    "build:renderer": "vite build",
+    "build": "npm run typecheck && npm run build:main && npm run build:renderer",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "start": "npm run build && electron .",
+    "icons": "node scripts/generate-icons.js",
+    "pack:exe": "npm run icons && npm run build && electron-builder --win"
+  },
+  "build": {
+    "appId": "gg.verdant.coach",
+    "productName": "Verdant.gg",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist-electron/**/*",
+      "dist/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "dist/**"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "Verdant.gg-Portable.exe"
+    }
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "dotenv": "^16.4.7",
+    "lucide-react": "^0.475.0",
+    "qrcode": "^1.5.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@types/ws": "^8.5.14",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "concurrently": "^9.1.2",
+    "electron": "^34.2.0",
+    "electron-builder": "^26.18.0",
+    "postcss": "^8.5.1",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "wait-on": "^8.0.2"
+  }
+}
