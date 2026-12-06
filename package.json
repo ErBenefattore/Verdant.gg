@@ -1,7 +1,7 @@
 {
   "name": "verdant-gg",
-  "version": "1.0.0-beta.1",
-  "description": "Verdant.gg — Lightweight Material Design 3 League of Legends real-time draft, rune, summoner & dynamic itemization coach with LAN mobile second-screen companion",
+  "version": "1.0.0-beta.2",
+  "description": "Verdant.gg — League of Legends AI Draft, Profile Analytics, Macro Coach & Live Match Companion",
   "author": "ErBenefattore",
   "license": "MIT",
   "homepage": "https://github.com/ErBenefattore/Verdant.gg",

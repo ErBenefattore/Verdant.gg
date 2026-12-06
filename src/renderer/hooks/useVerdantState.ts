@@ -5,15 +5,18 @@ import {
   type ClientCommand,
   type CoachInsight,
   type ConnectionStatus,
+  type LiveChatMessage,
   type LiveGameState,
+  type RiotProfileState,
   type RuneBuildState,
   type UserSettings,
   type VerdantSnapshot,
 } from '../../shared/types';
-import { IPC_CHANNELS } from '../../shared/ipc';
+import { IPC_CHANNELS, type CommandResult } from '../../shared/ipc';
 
 const INITIAL_STATUS: ConnectionStatus = {
   mode: 'idle',
+  appVersion: '1.0.0-beta.2',
   lcuConnected: false,
   lcuPort: null,
   liveGameConnected: false,
@@ -23,14 +26,40 @@ const INITIAL_STATUS: ConnectionStatus = {
   geminiModel: 'gemini-4-hydrogen',
   geminiCooldownSec: 0,
   geminiLastError: null,
+  riotApiConfigured: false,
+  hardwareAccelerationActive: true,
   mobileServerUrl: null,
   mobileLanIp: null,
   mobilePort: 3847,
   mobileQrDataUrl: null,
   mobileClientsConnected: 0,
   overlayMode: false,
-  mockMode: false,
-  mockScenario: 'champ-select-top',
+};
+
+const INITIAL_PROFILE: RiotProfileState = {
+  loading: false,
+  error: null,
+  source: 'none',
+  account: null,
+  matches: [],
+  lpHistory: [],
+  accountStats: {
+    totalGames: 0,
+    wins: 0,
+    losses: 0,
+    winRate: 0,
+    avgKda: 0,
+    avgCsPerMin: 0,
+    avgGpm: 0,
+    avgVisionPerMin: 0,
+    avgKillParticipation: 0,
+    avgDraftScore: 0,
+    avgMacroScore: 0,
+    last10: [],
+    roleBreakdown: [],
+  },
+  championStats: [],
+  lastUpdatedAt: null,
 };
 
 export interface VerdantClientState {
@@ -39,10 +68,12 @@ export interface VerdantClientState {
   runeBuild: RuneBuildState | null;
   liveGame: LiveGameState | null;
   coachInsight: CoachInsight | null;
+  liveChat: LiveChatMessage[];
+  profile: RiotProfileState;
   settings: UserSettings;
   transport: 'electron' | 'websocket';
   wsConnected: boolean;
-  dispatch: (cmd: ClientCommand) => Promise<{ ok: boolean; error?: string }>;
+  dispatch: <T = unknown>(cmd: ClientCommand) => Promise<CommandResult<T>>;
 }
 
 export function useVerdantState(): VerdantClientState {
@@ -53,6 +84,8 @@ export function useVerdantState(): VerdantClientState {
   const [runeBuild, setRuneBuild] = useState<RuneBuildState | null>(null);
   const [liveGame, setLiveGame] = useState<LiveGameState | null>(null);
   const [coachInsight, setCoachInsight] = useState<CoachInsight | null>(null);
+  const [liveChat, setLiveChat] = useState<LiveChatMessage[]>([]);
+  const [profile, setProfile] = useState<RiotProfileState>(INITIAL_PROFILE);
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
   const [wsConnected, setWsConnected] = useState<boolean>(isElectron);
 
@@ -64,6 +97,8 @@ export function useVerdantState(): VerdantClientState {
     setRuneBuild(snap.runeBuild);
     setLiveGame(snap.liveGame);
     setCoachInsight(snap.coachInsight);
+    setLiveChat(snap.liveChat ?? []);
+    if (snap.profile) setProfile(snap.profile);
     setSettings(snap.settings);
   }, []);
 
@@ -78,6 +113,8 @@ export function useVerdantState(): VerdantClientState {
         api.onRuneBuildState((r) => setRuneBuild(r)),
         api.onGameStateUpdate((g) => setLiveGame(g)),
         api.onCoachInsight((i) => setCoachInsight(i)),
+        api.onLiveChatUpdate((msgs) => setLiveChat(msgs)),
+        api.onProfileUpdate((p) => setProfile(p)),
         api.onSettingsUpdate((cfg) => setSettings(cfg)),
       ];
       return () => {
@@ -85,7 +122,6 @@ export function useVerdantState(): VerdantClientState {
       };
     }
 
-    // LAN Mobile / Browser WebSocket transport
     let cancelled = false;
     let reconnectTimer: number | null = null;
 
@@ -122,6 +158,12 @@ export function useVerdantState(): VerdantClientState {
             case IPC_CHANNELS.COACH_INSIGHT:
               setCoachInsight(msg.payload as CoachInsight | null);
               break;
+            case IPC_CHANNELS.LIVE_CHAT_UPDATE:
+              setLiveChat(msg.payload as LiveChatMessage[]);
+              break;
+            case IPC_CHANNELS.PROFILE_UPDATE:
+              setProfile(msg.payload as RiotProfileState);
+              break;
             case IPC_CHANNELS.SETTINGS_UPDATE:
               setSettings(msg.payload as UserSettings);
               break;
@@ -151,9 +193,9 @@ export function useVerdantState(): VerdantClientState {
   }, [applySnapshot, isElectron]);
 
   const dispatch = useCallback(
-    async (cmd: ClientCommand): Promise<{ ok: boolean; error?: string }> => {
+    async <T = unknown,>(cmd: ClientCommand): Promise<CommandResult<T>> => {
       if (isElectron && window.verdantAPI) {
-        return window.verdantAPI.dispatchCommand(cmd);
+        return window.verdantAPI.dispatchCommand<T>(cmd);
       }
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -171,6 +213,8 @@ export function useVerdantState(): VerdantClientState {
     runeBuild,
     liveGame,
     coachInsight,
+    liveChat,
+    profile,
     settings,
     transport: isElectron ? 'electron' : 'websocket',
     wsConnected,

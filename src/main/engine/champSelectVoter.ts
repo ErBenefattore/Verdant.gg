@@ -1,4 +1,9 @@
-import { findChampionMetaById, findChampionMetaByName, type ChampionMeta } from '../../shared/champions';
+import {
+  CHAMPION_META_DB,
+  findChampionMetaById,
+  findChampionMetaByName,
+  type ChampionMeta,
+} from '../../shared/champions';
 import type {
   ChampSelectMember,
   ChampVoteCandidate,
@@ -9,8 +14,9 @@ import type { DataDragonService } from '../services/ddragon';
 
 export interface GeminiVoteAdjustment {
   championName: string;
-  delta: number; // clamped to [-0.8, +0.8]
+  delta: number; // clamped to [-1.2, +1.5] so live patch meta can surface any S+ pick
   reason?: string;
+  metaWinRate?: number;
 }
 
 export function clampVoteScore(raw: number): number {
@@ -69,21 +75,25 @@ export function summarizeTeamComp(
   return summary;
 }
 
-function getFallbackMeta(name: string, ddragon: DataDragonService): ChampionMeta {
+function buildFallbackMeta(
+  name: string,
+  role: Role,
+  ddragon: DataDragonService
+): ChampionMeta {
   const dd = ddragon.getChampionByName(name);
   return {
     id: dd?.id ?? 0,
     key: dd?.key ?? name.replace(/[^a-zA-Z0-9]/g, ''),
     name: dd?.name ?? name,
-    roles: ['TOP', 'MIDDLE', 'JUNGLE'],
-    damage: 'AD',
-    isFrontline: false,
+    roles: [role],
+    damage: role === 'MIDDLE' || role === 'UTILITY' ? 'AP' : 'AD',
+    isFrontline: role === 'TOP' || role === 'JUNGLE',
     hardCc: 1,
     engage: 1,
-    tankiness: 1,
+    tankiness: role === 'TOP' ? 2 : 1,
     healing: 1,
     shielding: 0,
-    kiteThreat: 1,
+    kiteThreat: role === 'BOTTOM' ? 2 : 1,
     antiTank: 1,
     splitPush: 1,
     goodAgainst: [],
@@ -92,8 +102,11 @@ function getFallbackMeta(name: string, ddragon: DataDragonService): ChampionMeta
   };
 }
 
+/**
+ * Evaluates ALL viable champions for `localRole` regardless of personal champion pool,
+ * combining deterministic comp/matchup scoring with live Gemini patch-meta refinements.
+ */
 export function computeChampSelectVotes(params: {
-  championPool: string[];
   localRole: Role;
   localChampionId: number;
   myTeam: ChampSelectMember[];
@@ -103,7 +116,6 @@ export function computeChampSelectVotes(params: {
   geminiAdjustments?: Map<string, GeminiVoteAdjustment>;
 }): { votes: ChampVoteCandidate[]; compSummary: TeamCompSummary } {
   const {
-    championPool,
     localRole,
     localChampionId,
     myTeam,
@@ -129,38 +141,62 @@ export function computeChampSelectVotes(params: {
     .filter((a) => !a.isLocalPlayer && a.championId > 0)
     .map((a) => (a.championName || ddragon.getChampionById(a.championId)?.name || '').toLowerCase());
 
-  // Direct lane opponent if assigned positions are visible
   const laneOpponent = theirTeam.find(
     (e) => e.championId > 0 && e.assignedPosition === localRole
   );
   const laneOppName = laneOpponent?.championName.toLowerCase() ?? '';
 
-  const uniquePool = Array.from(
-    new Set(championPool.map((c) => c.trim()).filter(Boolean))
-  );
+  // Candidate roster: ALL champions viable for localRole + any champion surfaced by live Gemini meta search + currently hovered champion
+  const candidateMap = new Map<string, ChampionMeta>();
 
-  const votes: ChampVoteCandidate[] = uniquePool.map((poolEntry, poolIdx) => {
-    const meta = findChampionMetaByName(poolEntry) ?? getFallbackMeta(poolEntry, ddragon);
+  for (const meta of CHAMPION_META_DB) {
+    if (meta.roles.includes(localRole)) {
+      candidateMap.set(meta.name.toLowerCase(), meta);
+    }
+  }
+
+  // Ensure Gemini-recommended meta picks from the entire 170+ LoL roster are always included!
+  if (geminiAdjustments) {
+    for (const adj of geminiAdjustments.values()) {
+      const key = adj.championName.toLowerCase();
+      if (!candidateMap.has(key)) {
+        const known = findChampionMetaByName(adj.championName);
+        candidateMap.set(key, known ?? buildFallbackMeta(adj.championName, localRole, ddragon));
+      }
+    }
+  }
+
+  // Ensure currently hovered/locked champion is included
+  if (localChampionId > 0) {
+    const hoveredDd = ddragon.getChampionById(localChampionId);
+    if (hoveredDd && !candidateMap.has(hoveredDd.name.toLowerCase())) {
+      const known = findChampionMetaById(localChampionId);
+      candidateMap.set(
+        hoveredDd.name.toLowerCase(),
+        known ?? buildFallbackMeta(hoveredDd.name, localRole, ddragon)
+      );
+    }
+  }
+
+  const votes: ChampVoteCandidate[] = Array.from(candidateMap.values()).map((meta) => {
     const isBanned = meta.id > 0 && bannedIds.has(meta.id);
     const isPicked = meta.id > 0 && takenIds.has(meta.id);
     const isHovered = meta.id > 0 && meta.id === localChampionId;
 
-    // Base score starts at 2.8 + slight core comfort weight for earlier pool entries
-    let score = 2.8 + Math.max(0, 0.25 - poolIdx * 0.025);
+    let score = 2.9;
     const reasons: string[] = [];
     const tags: string[] = [];
 
     // 1. Role fit
     if (meta.roles[0] === localRole) {
-      score += 0.55;
+      score += 0.45;
       tags.push(`Primary ${localRole}`);
     } else if (meta.roles.includes(localRole)) {
-      score += 0.25;
+      score += 0.2;
       tags.push(`Flex ${localRole}`);
     } else {
-      score -= 0.9;
+      score -= 0.7;
       tags.push('Off-Role');
-      reasons.push(`Off-role in ${localRole}`);
     }
 
     // 2. Team AD / AP Damage Balance
@@ -168,10 +204,10 @@ export function computeChampSelectVotes(params: {
       if (meta.damage === 'AP') {
         score += 0.75;
         tags.push('Fixes Full-AD');
-        reasons.push('Adds vital AP damage to heavy-AD team');
+        reasons.push('Adds vital AP threat to heavy-AD team');
       } else if (meta.damage === 'AD') {
         score -= 0.55;
-        reasons.push('Team already heavy AD (enemy Armor stacks hard)');
+        reasons.push('Team already heavy AD — enemy Armor stacks hard');
       }
     } else if (compSummary.allyApCount >= 3 && compSummary.allyAdCount === 0) {
       if (meta.damage === 'AD') {
@@ -184,11 +220,11 @@ export function computeChampSelectVotes(params: {
     }
 
     // 3. Frontline / Engage / Hard CC Need
-    if (compSummary.allyFrontline === 0) {
+    if (compSummary.allyFrontline === 0 && (localRole === 'TOP' || localRole === 'JUNGLE' || localRole === 'UTILITY')) {
       if (meta.isFrontline) {
         score += 0.6;
-        tags.push('Needed Frontline');
-        reasons.push('Provides missing frontline anchor');
+        tags.push('Frontline');
+        reasons.push('Provides missing frontline engage anchor');
       } else if (meta.tankiness === 0) {
         score -= 0.35;
       }
@@ -198,20 +234,20 @@ export function computeChampSelectVotes(params: {
       tags.push('Lockdown CC');
     }
 
-    // 4. Enemy Tank / Kite / Bruiser Profile
+    // 4. Enemy Tank / Kite Profile
     if (compSummary.enemyTanks >= 2 && meta.antiTank >= 2) {
       score += 0.55;
-      tags.push('Tank Shredder');
-      reasons.push(`Punishes ${compSummary.enemyTanks}+ enemy frontline tanks`);
+      tags.push('Tank Shred');
+      reasons.push(`Punishes ${compSummary.enemyTanks}+ enemy tanks`);
     }
     if (compSummary.enemyKiteThreat >= 3) {
       if (meta.engage >= 2 || meta.kiteThreat >= 2) {
-        score += 0.4;
+        score += 0.35;
         tags.push('Gap Close');
       } else if (meta.engage === 0 && meta.kiteThreat === 0) {
-        score -= 0.65;
+        score -= 0.6;
         tags.push('Kite Risk');
-        reasons.push('High enemy range/kite threat');
+        reasons.push('Vulnerable to high enemy kiting range');
       }
     }
 
@@ -230,11 +266,11 @@ export function computeChampSelectVotes(params: {
       }
       if (meta.strugglesAgainst.some((b) => b.toLowerCase() === enemyName)) {
         const isLane = enemyName === laneOppName;
-        score -= isLane ? 0.95 : 0.35;
+        score -= isLane ? 0.9 : 0.35;
         badCount += 1;
         if (isLane) {
-          tags.push(`Hard Lane`);
-          reasons.unshift(`Tough matchup into ${laneOpponent?.championName}`);
+          tags.push('Hard Lane');
+          reasons.unshift(`Tough lane into ${laneOpponent?.championName}`);
         }
       }
     }
@@ -245,29 +281,27 @@ export function computeChampSelectVotes(params: {
       reasons.push(`Countered by ${badCount} enemy picks`);
     }
 
-    // 6. Ally Synergy (e.g., knockups for Yasuo, dive follow-up for Diana)
+    // 6. Ally Synergy
     const synergyHits = allyNames.filter((a) =>
       meta.synergizesWith.some((s) => s.toLowerCase() === a)
     );
     if (synergyHits.length > 0) {
-      score += Math.min(0.65, synergyHits.length * 0.35);
-      tags.push('Team Synergy');
-      reasons.push(`Synergizes with ally engage/setup`);
+      score += Math.min(0.6, synergyHits.length * 0.3);
+      tags.push('Synergy');
+      reasons.push('Strong wombo/setup synergy with allies');
     }
 
-    // Penalize unavailable picks to bottom while keeping score strictly in [0.1, 5.0]
     if (isBanned || isPicked) {
       score = 0.1;
-      reasons.unshift(isBanned ? 'Banned in draft' : 'Already picked');
+      reasons.unshift(isBanned ? 'Banned' : 'Picked');
     }
 
     const deterministicScore = clampVoteScore(score);
 
-    // Optional Gemini refinement delta (clamped & never resurrecting banned/picked)
     const geminiAdj = geminiAdjustments?.get(meta.name.toLowerCase());
     const geminiDelta =
       !isBanned && !isPicked && geminiAdj
-        ? Math.round(Math.max(-0.8, Math.min(0.8, geminiAdj.delta)) * 10) / 10
+        ? Math.round(Math.max(-1.2, Math.min(1.5, geminiAdj.delta)) * 10) / 10
         : 0;
 
     const finalScore =
@@ -276,7 +310,7 @@ export function computeChampSelectVotes(params: {
     const primaryReason =
       geminiAdj?.reason && !isBanned && !isPicked
         ? geminiAdj.reason
-        : reasons[0] ?? `Solid comfort pick for ${localRole}`;
+        : reasons[0] ?? `Meta-viable ${localRole.toLowerCase()} pick`;
 
     return {
       championId: meta.id,
@@ -292,10 +326,10 @@ export function computeChampSelectVotes(params: {
       isPicked,
       isHovered,
       roles: meta.roles,
+      metaWinRate: geminiAdj?.metaWinRate,
     };
   });
 
-  // Sort highest vote first, putting banned/picked at the bottom
   votes.sort((a, b) => {
     const aAvail = !a.isBanned && !a.isPicked ? 1 : 0;
     const bAvail = !b.isBanned && !b.isPicked ? 1 : 0;

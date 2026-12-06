@@ -3,7 +3,9 @@ import type {
   ClientCommand,
   CoachInsight,
   ConnectionStatus,
+  LiveChatMessage,
   LiveGameState,
+  RiotProfileState,
   RuneBuildState,
   UserSettings,
   VerdantSnapshot,
@@ -20,17 +22,27 @@ export const IPC_CHANNELS = {
   RUNE_BUILD_STATE: 'rune-build-state',
   GAME_STATE_UPDATE: 'game-state-update',
   COACH_INSIGHT: 'coach-insight',
+  LIVE_CHAT_UPDATE: 'live-chat-update',
+  PROFILE_UPDATE: 'profile-update',
   SETTINGS_UPDATE: 'settings-update',
 } as const;
 
+export interface CommandResult<T = unknown> {
+  ok: boolean;
+  error?: string;
+  data?: T;
+}
+
 export interface VerdantBridgeAPI {
   getSnapshot: () => Promise<VerdantSnapshot>;
-  dispatchCommand: (command: ClientCommand) => Promise<{ ok: boolean; error?: string }>;
+  dispatchCommand: <T = unknown>(command: ClientCommand) => Promise<CommandResult<T>>;
   onStatusUpdate: (cb: (status: ConnectionStatus) => void) => () => void;
   onChampSelectUpdate: (cb: (state: ChampSelectState | null) => void) => () => void;
   onRuneBuildState: (cb: (state: RuneBuildState | null) => void) => () => void;
   onGameStateUpdate: (cb: (state: LiveGameState | null) => void) => () => void;
   onCoachInsight: (cb: (insight: CoachInsight | null) => void) => () => void;
+  onLiveChatUpdate: (cb: (messages: LiveChatMessage[]) => void) => () => void;
+  onProfileUpdate: (cb: (profile: RiotProfileState) => void) => () => void;
   onSettingsUpdate: (cb: (settings: UserSettings) => void) => () => void;
 }
 

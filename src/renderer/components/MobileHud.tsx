@@ -5,7 +5,6 @@ import {
   Check,
   Coins,
   Crown,
-  FlaskConical,
   Send,
   ShieldCheck,
   Sparkles,
@@ -130,18 +129,6 @@ export const MobileHud: React.FC<MobileHudProps> = ({
               {wsConnected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
               {wsConnected ? 'PC Linked' : 'Offline'}
             </span>
-            <button
-              type="button"
-              onClick={() => onDispatch({ type: 'toggle-mock', enabled: !status.mockMode })}
-              className={`m3-chip px-2.5 py-1 text-[11px] border ${
-                status.mockMode
-                  ? 'bg-m3-tertiary-container text-m3-on-tertiary-container border-m3-tertiary/50'
-                  : 'bg-m3-surface-high text-m3-on-surface-variant border-m3-outline-variant/50'
-              }`}
-            >
-              <FlaskConical className="h-3 w-3" />
-              Mock
-            </button>
           </div>
         </div>
 
@@ -465,16 +452,7 @@ export const MobileHud: React.FC<MobileHudProps> = ({
                   return (
                     <div
                       key={cand.championName}
-                      onClick={() => {
-                        if (status.mockMode && !unavailable) {
-                          onDispatch({
-                            type: 'mock-select-champion',
-                            championName: cand.championName,
-                            lockIn: false,
-                          });
-                        }
-                      }}
-                      className={`rounded-2xl p-2.5 border flex items-center gap-2.5 ${
+                      className={`rounded-lg p-2.5 border flex items-center gap-2.5 ${
                         cand.isHovered
                           ? 'bg-m3-primary-container/40 border-m3-primary'
                           : unavailable
@@ -529,18 +507,8 @@ export const MobileHud: React.FC<MobileHudProps> = ({
             <ShieldCheck className="mx-auto h-10 w-10 text-m3-primary" />
             <h2 className="text-base font-bold">Waiting for League Match</h2>
             <p className="text-xs text-m3-on-surface-variant leading-relaxed">
-              Enter Champ Select or Practice Tool on your PC. Your phone will switch views automatically with zero delay.
+              Enter Champ Select or a live League match on your PC. Your phone will sync automatically with zero delay.
             </p>
-            <button
-              type="button"
-              onClick={() =>
-                onDispatch({ type: 'set-mock-scenario', scenario: 'champ-select-top' })
-              }
-              className="m3-btn-primary w-full text-xs"
-            >
-              <FlaskConical className="h-4 w-4" />
-              Try Mock Champ Select on Phone
-            </button>
           </section>
         )}
       </main>

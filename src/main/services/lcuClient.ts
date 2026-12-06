@@ -306,6 +306,31 @@ export class LcuClientService {
   }
 
   /**
+   * Hover, lock-in pick, or ban a champion directly from within Verdant.gg.
+   */
+  public async performChampSelectAction(
+    actionId: number,
+    championId: number,
+    completed: boolean
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.credentials) {
+      return { ok: false, error: 'League Client not connected' };
+    }
+    const res = await this.request<unknown>(
+      'PATCH',
+      `/lol-champ-select/v1/session/actions/${actionId}`,
+      { championId, completed }
+    );
+    if (res.status >= 200 && res.status < 300) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: res.error ?? `LCU action rejected (HTTP ${res.status})`,
+    };
+  }
+
+  /**
    * Cleans up stale `[LushCoach]` rune pages from prior sessions on Champ Select entry
    * so the League client rune dropdown never accumulates duplicate pages.
    */

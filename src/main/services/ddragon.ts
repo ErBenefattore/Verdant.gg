@@ -270,6 +270,17 @@ export class DataDragonService {
     return null;
   }
 
+  public getAllChampions(): Array<{ id: number; key: string; name: string; tags: string[] }> {
+    return Array.from(this.championsById.values())
+      .map((c) => ({
+        id: Number(c.key),
+        key: c.id,
+        name: c.name,
+        tags: c.tags ?? [],
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
   public getItem(itemId: number): DDragonItem | null {
     return this.itemsById.get(itemId) ?? null;
   }

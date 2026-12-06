@@ -364,7 +364,7 @@ export function solveDynamicLiveBuild(params: {
         itemId: sit.id,
         name: ddragon.getItemName(sit.id, sit.name),
         goldCost: ddragon.getItemGold(sit.id, sit.gold),
-        score: 72,
+        score: 74,
         category: 'situational-pivot',
         reason: `${sit.trigger}`,
         counterTags: [sit.tag],
@@ -372,8 +372,59 @@ export function solveDynamicLiveBuild(params: {
     }
   }
 
+  // 5. Expanded full-page situational & counter pool so the in-game page shows 12+ real options (not just 6 core items)
+  const expandedSituationalPool: Array<{
+    id: number;
+    name: string;
+    gold: number;
+    tag: string;
+    reason: string;
+    score: number;
+  }> = isTankChamp
+    ? [
+        { id: 3075, name: 'Thornmail', gold: 2450, tag: 'Anti-Heal', reason: 'Reflects AA damage and applies Grievous Wounds', score: 70 },
+        { id: 2504, name: 'Kaenic Rookern', gold: 2900, tag: 'Anti-AP', reason: 'Heavy magic shield vs burst mages', score: 69 },
+        { id: 3143, name: "Randuin's Omen", gold: 2700, tag: 'Anti-Crit', reason: 'Reduces critical strike damage from fed ADCs', score: 68 },
+        { id: 3110, name: 'Frozen Heart', gold: 2500, tag: 'Anti-AS', reason: 'Cripples enemy attack speed carries in aura', score: 67 },
+        { id: 3065, name: 'Spirit Visage', gold: 2700, tag: 'Sustain', reason: 'Boosts all self-healing and shields by 25%', score: 66 },
+        { id: 4401, name: 'Force of Nature', gold: 2800, tag: 'Anti-DoT', reason: 'Movespeed + stacking MR vs sustained AP', score: 65 },
+        { id: 3193, name: 'Jak\'Sho, The Protean', gold: 3200, tag: 'Teamfight', reason: 'Amplifies bonus Armor & MR in extended fights', score: 64 },
+      ]
+    : isApChamp
+    ? [
+        { id: 3157, name: "Zhonya's Hourglass", gold: 3250, tag: 'Stasis', reason: 'Nullifies assassin burst and dive combos', score: 71 },
+        { id: 3102, name: "Banshee's Veil", gold: 3000, tag: 'Spellshield', reason: 'Blocks key engage/pick spells before fights', score: 70 },
+        { id: 3165, name: 'Morellonomicon', gold: 2950, tag: 'Anti-Heal', reason: 'Full Grievous Wounds upgrade for teamfights', score: 69 },
+        { id: 3135, name: 'Void Staff', gold: 3000, tag: 'Magic Pen', reason: '40% Magic Pen against heavy MR frontlines', score: 68 },
+        { id: 3137, name: 'Cryptbloom', gold: 2850, tag: 'Pen + Haste', reason: 'Magic Pen + teamfight healing nova on takedown', score: 67 },
+        { id: 3089, name: "Rabadon's Deathcap", gold: 3600, tag: 'Late Spike', reason: 'Maximum AP multiplier to close out games', score: 66 },
+        { id: 3116, name: "Rylai's Crystal Scepter", gold: 2600, tag: 'Kite/Slow', reason: 'Applies 30% slow on spells to kite bruisers', score: 65 },
+      ]
+    : [
+        { id: 3026, name: 'Guardian Angel', gold: 3200, tag: 'Revive', reason: 'Game-saving stasis revive for late Baron/Elder fights', score: 71 },
+        { id: 6333, name: "Death's Dance", gold: 3300, tag: 'Anti-Burst', reason: 'Converts 30% burst into bleed + resets on takedown', score: 70 },
+        { id: 3156, name: 'Maw of Malmortius', gold: 3100, tag: 'Anti-AP', reason: 'Lifeline magic shield + omnivamp vs AP burst', score: 69 },
+        { id: 3053, name: "Sterak's Gage", gold: 3200, tag: 'Anti-Burst', reason: 'Massive tenacity + lifeline shield in 5v5 dives', score: 68 },
+        { id: 3033, name: 'Mortal Reminder', gold: 3200, tag: 'Pen + Anti-Heal', reason: 'Combines % Armor Pen and Grievous Wounds', score: 67 },
+        { id: 3071, name: 'Black Cleaver', gold: 3000, tag: 'Armor Shred', reason: 'Shreds up to 30% Armor for your entire AD team', score: 66 },
+        { id: 3139, name: 'Mercurial Scimitar', gold: 3200, tag: 'QSS Cleanse', reason: 'Cleanses suppressions and point-and-click hard CC', score: 65 },
+        { id: 3181, name: 'Hullbreaker', gold: 3000, tag: 'Splitpush', reason: 'Accelerates sidelane tower pressure when ahead', score: 64 },
+      ];
+
+  for (const sit of expandedSituationalPool) {
+    pushRec({
+      itemId: sit.id,
+      name: ddragon.getItemName(sit.id, sit.name),
+      goldCost: ddragon.getItemGold(sit.id, sit.gold),
+      score: sit.score,
+      category: 'situational-pivot',
+      reason: sit.reason,
+      counterTags: [sit.tag],
+    });
+  }
+
   recommendations.sort((a, b) => b.score - a.score);
-  const topRecs = recommendations.slice(0, 6);
+  const topRecs = recommendations.slice(0, 12);
 
   // Build Gold Thresholds & Next Recall Plan
   const buyNow = topRecs.filter((r) => r.canAffordNow).slice(0, 2);

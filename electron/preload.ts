@@ -1,11 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { IPC_CHANNELS, type VerdantBridgeAPI } from '../src/shared/ipc';
+import { IPC_CHANNELS, type CommandResult, type VerdantBridgeAPI } from '../src/shared/ipc';
 import type {
   ChampSelectState,
   ClientCommand,
   CoachInsight,
   ConnectionStatus,
+  LiveChatMessage,
   LiveGameState,
+  RiotProfileState,
   RuneBuildState,
   UserSettings,
   VerdantSnapshot,
@@ -23,11 +25,8 @@ function createListener<T>(channel: string, cb: (payload: T) => void): () => voi
 
 const verdantAPI: VerdantBridgeAPI = {
   getSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SNAPSHOT) as Promise<VerdantSnapshot>,
-  dispatchCommand: (command: ClientCommand) =>
-    ipcRenderer.invoke(IPC_CHANNELS.DISPATCH_COMMAND, command) as Promise<{
-      ok: boolean;
-      error?: string;
-    }>,
+  dispatchCommand: <T = unknown>(command: ClientCommand) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DISPATCH_COMMAND, command) as Promise<CommandResult<T>>,
   onStatusUpdate: (cb) => createListener<ConnectionStatus>(IPC_CHANNELS.STATUS_UPDATE, cb),
   onChampSelectUpdate: (cb) =>
     createListener<ChampSelectState | null>(IPC_CHANNELS.CHAMP_SELECT_UPDATE, cb),
@@ -36,6 +35,8 @@ const verdantAPI: VerdantBridgeAPI = {
   onGameStateUpdate: (cb) =>
     createListener<LiveGameState | null>(IPC_CHANNELS.GAME_STATE_UPDATE, cb),
   onCoachInsight: (cb) => createListener<CoachInsight | null>(IPC_CHANNELS.COACH_INSIGHT, cb),
+  onLiveChatUpdate: (cb) => createListener<LiveChatMessage[]>(IPC_CHANNELS.LIVE_CHAT_UPDATE, cb),
+  onProfileUpdate: (cb) => createListener<RiotProfileState>(IPC_CHANNELS.PROFILE_UPDATE, cb),
   onSettingsUpdate: (cb) => createListener<UserSettings>(IPC_CHANNELS.SETTINGS_UPDATE, cb),
 };
 

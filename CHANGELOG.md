@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.0.0-beta.2] — 2026-12-06 (Beta 2 — iTero Overhaul & Online Gemini AI)
+
+### Highlights
+- **iTero-Inspired Homescreen & Clean Obsidian UI**: Redesigned the entire desktop client with a sharp dark esports aesthetic, custom frameless window controls, and zero Alt-key native menu bar.
+- **Direct Riot Login & Match History**: Auto-signs in via the running League Client (zero API key needed) or looks up any Riot ID (`Name#Tag` + Region) via Riot API with Match History, Account Statistics, Champion Statistics, Ranked Solo LP Graph, and AI Draft/Macro Score rings.
+- **Full iTero Feature Suite**: Added **Macro Coach** (post-game match review), **Live Patch Tier List**, **Draft Simulator**, and **Patch Meta & Counter Explorer**.
+- **Online Gemini Search AI (`gemini-4-hydrogen`)**: Live draft helper, live build coach, tier list, and macro coach now ground recommendations in current-patch web statistics and community reports (strictly ignoring outdated patches/seasons).
+- **All-Champion Meta Recommendations**: Removed the personal champion pool restriction so draft recommendations evaluate all viable champions in the current meta.
+- **Direct In-App Pick & Ban**: Hover, Lock In, or Ban any champion directly from within Verdant.gg during Champ Select.
+- **Linear In-Game Build Path + 12-Item Page + 1-Minute Live Coach Chatbot**: Clear linear progression strip (`Starter → Boots → Core 1 → Core 2 → Core 3 → Late Flex`), expanded 12-item situational/counter page, and an interactive in-game chatbot that posts 1-minute tactical updates and answers on-demand questions.
+- **GPU Hardware Acceleration Option**: Configurable in Settings (enabled by default so League keeps CPU headroom) with one-click Restart to Apply.
+
+### Removed
+- Removed Mock Champ Select and Mock Live Match simulator features.
+- Removed personal Champion Pool setting.
+- Removed native Electron Alt-key menu bar (`File / Edit / View...`).
+
+---
+
 ## [1.0.0-beta.1] — 2026-12-06 (Public Beta)
 
 ### Highlights

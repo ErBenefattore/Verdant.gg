@@ -8,19 +8,25 @@ import {
   type ClientCommand,
   type CoachInsight,
   type ConnectionStatus,
+  type DraftSimResult,
   type LcuPushStatus,
+  type LiveChatMessage,
   type LiveGameState,
-  type MockScenarioId,
+  type RiotProfileState,
   type Role,
   type RuneBuildPreset,
   type RuneBuildState,
+  type TierListEntry,
+  type TierListState,
   type UserSettings,
   type VerdantSnapshot,
 } from '../../shared/types';
-import { IPC_CHANNELS } from '../../shared/ipc';
+import { IPC_CHANNELS, type CommandResult } from '../../shared/ipc';
+import { CHAMPION_META_DB } from '../../shared/champions';
 import { DataDragonService } from '../services/ddragon';
 import { LcuClientService, type LcuChampSelectSession } from '../services/lcuClient';
 import { LiveClientService } from '../services/liveClient';
+import { emptyProfileState, RiotProfileService } from '../services/riotProfile';
 import {
   computeChampSelectVotes,
   type GeminiVoteAdjustment,
@@ -28,7 +34,6 @@ import {
 import { generateThreeRuneBuildPresets } from '../engine/runeAndBuildPresets';
 import { solveDynamicLiveBuild } from '../engine/buildSolver';
 import { GeminiCoachService } from '../engine/geminiCoach';
-import { MockMatchSimulator } from '../engine/mockSimulator';
 import { MobileBridgeServer } from '../server/mobileBridge';
 
 export type EmitFn = (channel: string, payload: unknown) => void;
@@ -62,26 +67,31 @@ function defaultPushStatus(): LcuPushStatus {
 export class VerdantOrchestrator {
   private readonly userDataPath: string;
   private readonly settingsPath: string;
+  private readonly appVersion: string;
+  private readonly hardwareAccelerationActive: boolean;
   private readonly emitToRenderer: EmitFn;
   private readonly onToggleOverlay: () => boolean;
+  private readonly onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
+  private readonly onRestartApp: () => void;
 
   private readonly ddragon: DataDragonService;
   private readonly lcu: LcuClientService;
   private readonly liveClient: LiveClientService;
   private readonly gemini: GeminiCoachService;
-  private readonly mockSim: MockMatchSimulator;
+  private readonly riotProfile: RiotProfileService;
   private readonly mobileBridge: MobileBridgeServer;
 
   private settings: UserSettings;
   private overlayMode = false;
-  private mockMode = false;
 
   private champSelectState: ChampSelectState | null = null;
   private runeBuildState: RuneBuildState | null = null;
   private liveGameState: LiveGameState | null = null;
   private coachInsight: CoachInsight | null = null;
+  private liveChatMessages: LiveChatMessage[] = [];
+  private profileState: RiotProfileState = emptyProfileState();
 
-  // Diff cache so IPC & WebSocket only fire on meaningful state changes
+  private tierListCache = new Map<string, TierListState>();
   private lastHashes = new Map<string, string>();
 
   // Session tracking
@@ -89,9 +99,12 @@ export class VerdantOrchestrator {
   private lastDraftGeminiKey = '';
   private lastLiveEnemyKills = 0;
   private lastLiveRecallPrompted = false;
+  private lastLiveChatMinute = -1;
+  private liveChatMinuteInFlight = false;
   private lastAutoPushedKey = '';
   private activeChampSelectSessionId = '';
   private inChampSelect = false;
+  private lcuAutoSynced = false;
 
   // Timers
   private lcuDiscoveryTimer: NodeJS.Timeout | null = null;
@@ -103,13 +116,21 @@ export class VerdantOrchestrator {
   constructor(params: {
     userDataPath: string;
     staticDir: string;
+    appVersion: string;
+    hardwareAccelerationActive: boolean;
     emitToRenderer: EmitFn;
     onToggleOverlay: () => boolean;
+    onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
+    onRestartApp: () => void;
   }) {
     this.userDataPath = params.userDataPath;
     this.settingsPath = path.join(this.userDataPath, 'settings.json');
+    this.appVersion = params.appVersion;
+    this.hardwareAccelerationActive = params.hardwareAccelerationActive;
     this.emitToRenderer = params.emitToRenderer;
     this.onToggleOverlay = params.onToggleOverlay;
+    this.onWindowControl = params.onWindowControl;
+    this.onRestartApp = params.onRestartApp;
 
     this.settings = this.loadSettings();
     const envPort = Number(process.env.VERDANT_MOBILE_PORT);
@@ -120,8 +141,8 @@ export class VerdantOrchestrator {
     this.ddragon = new DataDragonService(this.userDataPath);
     this.lcu = new LcuClientService(this.userDataPath);
     this.liveClient = new LiveClientService();
-    this.gemini = new GeminiCoachService();
-    this.mockSim = new MockMatchSimulator();
+    this.gemini = new GeminiCoachService(this.settings.geminiApiKey);
+    this.riotProfile = new RiotProfileService(this.lcu, this.ddragon, this.settings.riotApiKey);
 
     this.mobileBridge = new MobileBridgeServer({
       port: this.settings.mobilePort,
@@ -141,10 +162,6 @@ export class VerdantOrchestrator {
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
-        championPool:
-          Array.isArray(parsed.championPool) && parsed.championPool.length > 0
-            ? parsed.championPool
-            : [...DEFAULT_SETTINGS.championPool],
       };
     } catch {
       return { ...DEFAULT_SETTINGS };
@@ -164,36 +181,49 @@ export class VerdantOrchestrator {
     await this.mobileBridge.start();
     this.emitStatusIfChanged();
 
-    // Download/load Data Dragon cache asynchronously so window opens instantaneously
     void this.ddragon.initialize().then(() => {
       this.emitStatusIfChanged();
-      if (this.mockMode) {
-        void this.refreshMockState();
+      // If user saved a Riot ID and Riot API is configured, hydrate profile on startup
+      if (!this.profileState.account && this.settings.savedRiotAccount && this.riotProfile.isRiotApiConfigured()) {
+        const { gameName, tagLine, region } = this.settings.savedRiotAccount;
+        void this.searchRiotProfile(gameName, tagLine, region);
       }
     });
 
-    // Immediate initial discovery probe
-    void this.lcu.discoverCredentials().then(() => this.emitStatusIfChanged());
+    void this.lcu.discoverCredentials().then((creds) => {
+      this.emitStatusIfChanged();
+      if (creds && !this.lcuAutoSynced) {
+        this.lcuAutoSynced = true;
+        void this.syncProfileFromLcu();
+      }
+    });
 
     // LCU Discovery heartbeat (every 4s when disconnected)
     this.lcuDiscoveryTimer = setInterval(() => {
       if (!this.lcu.isConnected()) {
-        void this.lcu.discoverCredentials().then(() => this.emitStatusIfChanged());
+        this.lcuAutoSynced = false;
+        void this.lcu.discoverCredentials().then((creds) => {
+          this.emitStatusIfChanged();
+          if (creds && !this.lcuAutoSynced) {
+            this.lcuAutoSynced = true;
+            void this.syncProfileFromLcu();
+          }
+        });
       }
     }, 4000);
 
-    // LCU Champ Select poller (every 1.2s when connected and not in mock mode)
+    // LCU Champ Select poller (every 1s when connected)
     this.champSelectTimer = setInterval(() => {
-      if (this.mockMode || this.tickingLcu || !this.lcu.isConnected()) return;
+      if (this.tickingLcu || !this.lcu.isConnected()) return;
       this.tickingLcu = true;
       void this.pollChampSelect().finally(() => {
         this.tickingLcu = false;
       });
-    }, 1200);
+    }, 1000);
 
-    // Live Client Data API poller (every 2s, per spec)
+    // Live Client Data API poller (every 2s)
     this.liveGameTimer = setInterval(() => {
-      if (this.mockMode || this.tickingLive) return;
+      if (this.tickingLive) return;
       this.tickingLive = true;
       void this.pollLiveGame().finally(() => {
         this.tickingLive = false;
@@ -221,6 +251,7 @@ export class VerdantOrchestrator {
 
     return {
       mode,
+      appVersion: this.appVersion,
       lcuConnected: this.lcu.isConnected(),
       lcuPort: this.lcu.getPort(),
       liveGameConnected: this.liveClient.isConnected(),
@@ -230,14 +261,14 @@ export class VerdantOrchestrator {
       geminiModel: this.gemini.getModel(),
       geminiCooldownSec: this.gemini.getCooldownRemainingSec(),
       geminiLastError: this.gemini.getLastError(),
+      riotApiConfigured: this.riotProfile.isRiotApiConfigured(),
+      hardwareAccelerationActive: this.hardwareAccelerationActive,
       mobileServerUrl: mobile.mobileUrl,
       mobileLanIp: mobile.lanIp,
       mobilePort: mobile.port,
       mobileQrDataUrl: mobile.qrDataUrl,
       mobileClientsConnected: mobile.clientsConnected,
       overlayMode: this.overlayMode,
-      mockMode: this.mockMode,
-      mockScenario: this.mockSim.getScenario(),
     };
   }
 
@@ -248,6 +279,8 @@ export class VerdantOrchestrator {
       runeBuild: this.runeBuildState,
       liveGame: this.liveGameState,
       coachInsight: this.coachInsight,
+      liveChat: this.liveChatMessages,
+      profile: this.profileState,
       settings: this.settings,
     };
   }
@@ -262,6 +295,56 @@ export class VerdantOrchestrator {
 
   private emitStatusIfChanged(): void {
     this.emitIfDiff(IPC_CHANNELS.STATUS_UPDATE, this.getStatus());
+  }
+
+  private async syncProfileFromLcu(): Promise<void> {
+    this.profileState = { ...this.profileState, loading: true, error: null };
+    this.emitIfDiff(IPC_CHANNELS.PROFILE_UPDATE, this.profileState);
+
+    const next = await this.riotProfile.fetchFromLcu();
+    this.profileState = next;
+    if (next.account) {
+      this.settings = {
+        ...this.settings,
+        savedRiotAccount: {
+          gameName: next.account.gameName,
+          tagLine: next.account.tagLine,
+          region: next.account.region,
+        },
+      };
+      this.saveSettings();
+      this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
+    }
+    this.emitIfDiff(IPC_CHANNELS.PROFILE_UPDATE, this.profileState);
+  }
+
+  private async searchRiotProfile(
+    gameName: string,
+    tagLine: string,
+    region: UserSettings['savedRiotAccount'] extends infer T
+      ? T extends { region: infer R }
+        ? R
+        : never
+      : never
+  ): Promise<void> {
+    this.profileState = { ...this.profileState, loading: true, error: null };
+    this.emitIfDiff(IPC_CHANNELS.PROFILE_UPDATE, this.profileState);
+
+    const next = await this.riotProfile.searchByRiotId(gameName, tagLine, region);
+    this.profileState = next;
+    if (next.account) {
+      this.settings = {
+        ...this.settings,
+        savedRiotAccount: {
+          gameName: next.account.gameName,
+          tagLine: next.account.tagLine,
+          region: next.account.region,
+        },
+      };
+      this.saveSettings();
+      this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
+    }
+    this.emitIfDiff(IPC_CHANNELS.PROFILE_UPDATE, this.profileState);
   }
 
   private async pollChampSelect(): Promise<void> {
@@ -282,7 +365,6 @@ export class VerdantOrchestrator {
     if (!this.inChampSelect) {
       this.inChampSelect = true;
       this.activeChampSelectSessionId = `cs-${Date.now()}`;
-      // Clean up stale [LushCoach] rune pages from prior sessions on Champ Select entry
       void this.lcu.cleanupStaleManagedPages(this.activeChampSelectSessionId);
     }
 
@@ -292,21 +374,33 @@ export class VerdantOrchestrator {
   private async processChampSelectSession(session: LcuChampSelectSession): Promise<void> {
     const flatActions = (session.actions ?? []).flat();
 
-    const getLockedMap = () => {
-      const locked = new Map<number, boolean>();
-      const hoveredChamp = new Map<number, number>();
-      for (const act of flatActions) {
-        if (act.type === 'pick') {
-          if (act.championId > 0) hoveredChamp.set(act.actorCellId, act.championId);
-          if (act.completed) locked.set(act.actorCellId, true);
+    const locked = new Map<number, boolean>();
+    const hoveredChamp = new Map<number, number>();
+    let activePickActionId: number | null = null;
+    let activeBanActionId: number | null = null;
+    let isMyTurnToPick = false;
+    let isMyTurnToBan = false;
+
+    for (const act of flatActions) {
+      if (act.type === 'pick') {
+        if (act.championId > 0) hoveredChamp.set(act.actorCellId, act.championId);
+        if (act.completed) locked.set(act.actorCellId, true);
+        if (act.actorCellId === session.localPlayerCellId && !act.completed) {
+          activePickActionId = act.id;
+          if (act.isInProgress) isMyTurnToPick = true;
+        }
+      } else if (act.type === 'ban') {
+        if (act.actorCellId === session.localPlayerCellId && !act.completed) {
+          activeBanActionId = act.id;
+          if (act.isInProgress) isMyTurnToBan = true;
         }
       }
-      return { locked, hoveredChamp };
-    };
+    }
 
-    const { locked, hoveredChamp } = getLockedMap();
-
-    const mapMembers = (list: LcuChampSelectSession['myTeam'], isMyTeam: boolean): ChampSelectMember[] =>
+    const mapMembers = (
+      list: LcuChampSelectSession['myTeam'],
+      isMyTeam: boolean
+    ): ChampSelectMember[] =>
       (list ?? []).map((p) => {
         const champId = p.championId || hoveredChamp.get(p.cellId) || p.championPickIntent || 0;
         const dd = champId > 0 ? this.ddragon.getChampionById(champId) : null;
@@ -316,7 +410,13 @@ export class VerdantOrchestrator {
           championName: dd?.name ?? (champId > 0 ? `Champ #${champId}` : ''),
           championKey: dd?.key ?? '',
           assignedPosition: mapLcuPositionToRole(p.assignedPosition),
-          isLockedIn: Boolean(locked.get(p.cellId) || (p.championId > 0 && !flatActions.some((a) => a.actorCellId === p.cellId && a.type === 'pick' && !a.completed))),
+          isLockedIn: Boolean(
+            locked.get(p.cellId) ||
+              (p.championId > 0 &&
+                !flatActions.some(
+                  (a) => a.actorCellId === p.cellId && a.type === 'pick' && !a.completed
+                ))
+          ),
           isLocalPlayer: isMyTeam && p.cellId === session.localPlayerCellId,
           spell1Id: p.spell1Id,
           spell2Id: p.spell2Id,
@@ -335,7 +435,6 @@ export class VerdantOrchestrator {
 
     const myTeamBans = (session.bans?.myTeamBans ?? []).filter((id) => id > 0);
     const theirTeamBans = (session.bans?.theirTeamBans ?? []).filter((id) => id > 0);
-    // Also capture completed ban actions if bans arrays are empty
     for (const act of flatActions) {
       if (act.type === 'ban' && act.completed && act.championId > 0) {
         if (!myTeamBans.includes(act.championId) && !theirTeamBans.includes(act.championId)) {
@@ -346,10 +445,12 @@ export class VerdantOrchestrator {
 
     const bannedSet = new Set<number>([...myTeamBans, ...theirTeamBans]);
     const phase = session.timer?.phase ?? 'BAN_PICK';
-    const timeLeftSec = Math.max(0, Math.round((session.timer?.adjustedTimeLeftInPhase ?? 0) / 1000));
+    const timeLeftSec = Math.max(
+      0,
+      Math.round((session.timer?.adjustedTimeLeftInPhase ?? 0) / 1000)
+    );
 
     const { votes, compSummary } = computeChampSelectVotes({
-      championPool: this.settings.championPool,
       localRole,
       localChampionId,
       myTeam,
@@ -369,13 +470,19 @@ export class VerdantOrchestrator {
       localChampionName,
       localChampionKey,
       localLockedIn,
+      activePickActionId,
+      activeBanActionId,
+      isMyTurnToPick,
+      isMyTurnToBan,
       myTeam,
       theirTeam,
       bans: {
         myTeamBans,
         theirTeamBans,
         myTeamBanNames: myTeamBans.map((id) => this.ddragon.getChampionById(id)?.name ?? `#${id}`),
-        theirTeamBanNames: theirTeamBans.map((id) => this.ddragon.getChampionById(id)?.name ?? `#${id}`),
+        theirTeamBanNames: theirTeamBans.map(
+          (id) => this.ddragon.getChampionById(id)?.name ?? `#${id}`
+        ),
       },
       votes,
       compSummary,
@@ -385,7 +492,6 @@ export class VerdantOrchestrator {
     this.emitIfDiff(IPC_CHANNELS.CHAMP_SELECT_UPDATE, nextState);
     this.emitStatusIfChanged();
 
-    // Update 3 Rune + Summoner + Paired Generic Build presets whenever a local champion is hovered/locked
     if (localChampionId > 0) {
       await this.syncRuneBuildPresetsForChampion({
         championId: localChampionId,
@@ -397,13 +503,11 @@ export class VerdantOrchestrator {
       });
     }
 
-    // Event-triggered Gemini draft refinement (hover/lock change or entering finalization)
-    const draftEventKey = `${localChampionId}:${localLockedIn}:${phase}:${theirTeam.filter((e) => e.championId > 0).length}`;
+    const draftEventKey = `${localRole}:${localChampionId}:${localLockedIn}:${phase}:${theirTeam.filter((e) => e.championId > 0).length}`;
     if (
       this.settings.geminiEnabled &&
       this.gemini.isConfigured() &&
-      draftEventKey !== this.lastDraftGeminiKey &&
-      (localChampionId > 0 || phase === 'FINALIZATION')
+      draftEventKey !== this.lastDraftGeminiKey
     ) {
       this.lastDraftGeminiKey = draftEventKey;
       void this.triggerGeminiChampSelect(nextState, false);
@@ -477,7 +581,6 @@ export class VerdantOrchestrator {
 
     this.emitIfDiff(IPC_CHANNELS.RUNE_BUILD_STATE, this.runeBuildState);
 
-    // Auto-push Option 1 cleanly on lock-in (once per champ+preset combination, respecting manual overrides)
     const autoPushKey = `${championId}:${activePresetIndex}:${activeSummoners.spell1.id}:${activeSummoners.spell2.id}`;
     if (shouldAutoPush && this.lastAutoPushedKey !== autoPushKey) {
       this.lastAutoPushedKey = autoPushKey;
@@ -491,41 +594,16 @@ export class VerdantOrchestrator {
     spell2Id: number
   ): Promise<void> {
     if (!this.runeBuildState) return;
-    const now = Date.now();
-
-    if (this.mockMode) {
-      this.runeBuildState = {
-        ...this.runeBuildState,
-        pushStatus: {
-          runePageStatus: 'mock-pushed',
-          runePageId: 777101,
-          runePageName: `[LushCoach] ${preset.championName} · ${preset.title}`,
-          runePageMessage: `Mock replaced single [LushCoach] slot (#777101) — 0 clutter`,
-          runePageUpdatedAt: now,
-          summonersStatus: 'mock-pushed',
-          summonersMessage: `Mock pushed ${this.ddragon.getSummonerSpell(spell1Id).name} + ${this.ddragon.getSummonerSpell(spell2Id).name}`,
-          summonersUpdatedAt: now,
-          itemSetStatus: 'mock-pushed',
-          itemSetMessage: `Mock synced paired generic build (${preset.playstyleTag})`,
-          itemSetUpdatedAt: now,
-        },
-      };
-      this.emitIfDiff(IPC_CHANNELS.RUNE_BUILD_STATE, this.runeBuildState);
-      return;
-    }
-
     const updatedStatus: LcuPushStatus = { ...this.runeBuildState.pushStatus };
 
     if (this.settings.autoPushRunes) {
       const runeRes = await this.lcu.pushRunePage(preset);
       Object.assign(updatedStatus, runeRes);
     }
-
     if (this.settings.autoPushSummoners) {
       const summRes = await this.lcu.pushSummonerSpells(spell1Id, spell2Id);
       Object.assign(updatedStatus, summRes);
     }
-
     if (this.settings.autoPushItemSet) {
       const itemRes = await this.lcu.pushItemSet(preset);
       Object.assign(updatedStatus, itemRes);
@@ -545,7 +623,10 @@ export class VerdantOrchestrator {
         this.liveGameState = null;
         this.lastLiveEnemyKills = 0;
         this.lastLiveRecallPrompted = false;
+        this.lastLiveChatMinute = -1;
+        this.liveChatMessages = [];
         this.emitIfDiff(IPC_CHANNELS.GAME_STATE_UPDATE, null);
+        this.emitIfDiff(IPC_CHANNELS.LIVE_CHAT_UPDATE, []);
         this.emitStatusIfChanged();
       }
       return;
@@ -554,10 +635,11 @@ export class VerdantOrchestrator {
     await this.processLiveGameData(raw);
   }
 
-  private async processLiveGameData(raw: Awaited<ReturnType<LiveClientService['pollAllGameData']>>): Promise<void> {
+  private async processLiveGameData(
+    raw: Awaited<ReturnType<LiveClientService['pollAllGameData']>>
+  ): Promise<void> {
     if (!raw) return;
 
-    // Ensure we have a matching baseline build for the active champion (even if app launched mid-game)
     const selfPlayer =
       raw.allPlayers.find(
         (p) =>
@@ -598,7 +680,8 @@ export class VerdantOrchestrator {
       this.emitIfDiff(IPC_CHANNELS.RUNE_BUILD_STATE, this.runeBuildState);
     }
 
-    const activePreset = this.runeBuildState?.presets[this.runeBuildState.activePresetIndex] ?? null;
+    const activePreset =
+      this.runeBuildState?.presets[this.runeBuildState.activePresetIndex] ?? null;
     const solved = solveDynamicLiveBuild({
       raw,
       baselineBuild: activePreset?.genericBuild ?? null,
@@ -609,9 +692,9 @@ export class VerdantOrchestrator {
     this.emitIfDiff(IPC_CHANNELS.GAME_STATE_UPDATE, solved);
     this.emitStatusIfChanged();
 
-    // Event-driven Gemini trigger: recall/fountain >= 800g OR major enemy kill spike (>= +3 kills)
     const enemyTotalKills = solved.enemyTeam.reduce((sum, e) => sum + e.kills, 0);
-    const enemySpiked = this.lastLiveEnemyKills > 0 && enemyTotalKills >= this.lastLiveEnemyKills + 3;
+    const enemySpiked =
+      this.lastLiveEnemyKills > 0 && enemyTotalKills >= this.lastLiveEnemyKills + 3;
     const recallReady = solved.activePlayer.currentGold >= 800 && !this.lastLiveRecallPrompted;
 
     if (solved.activePlayer.currentGold < 500) {
@@ -627,21 +710,43 @@ export class VerdantOrchestrator {
     if (this.settings.geminiEnabled && this.gemini.isConfigured() && (enemySpiked || recallReady)) {
       if (recallReady) this.lastLiveRecallPrompted = true;
       const trigger = enemySpiked ? 'enemy-spike' : 'recall';
-      void this.gemini.coachLiveGame(solved, trigger, false).then((insight) => {
-        if (insight) {
-          this.coachInsight = insight;
-          this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, insight);
-          this.emitStatusIfChanged();
-        }
-      });
+      void this.gemini
+        .coachLiveGame(solved, this.ddragon.getPatch(), trigger, false)
+        .then((insight) => {
+          if (insight) {
+            this.coachInsight = insight;
+            this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, insight);
+            this.emitStatusIfChanged();
+          }
+        });
     } else if (!this.coachInsight || this.coachInsight.source === 'deterministic') {
       this.coachInsight = this.gemini.buildDeterministicLiveInsight(solved);
       this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, this.coachInsight);
     }
+
+    // 1-minute live chatbot check-in (fires once per game minute)
+    const currentMinute = Math.floor(solved.gameTimeSec / 60);
+    if (
+      currentMinute >= 1 &&
+      currentMinute > this.lastLiveChatMinute &&
+      !this.liveChatMinuteInFlight
+    ) {
+      this.lastLiveChatMinute = currentMinute;
+      this.liveChatMinuteInFlight = true;
+      void this.gemini
+        .generateLiveMinuteUpdate(solved, this.ddragon.getPatch())
+        .then((msg) => {
+          this.liveChatMessages = [...this.liveChatMessages.slice(-29), msg];
+          this.emitIfDiff(IPC_CHANNELS.LIVE_CHAT_UPDATE, this.liveChatMessages);
+        })
+        .finally(() => {
+          this.liveChatMinuteInFlight = false;
+        });
+    }
   }
 
   private async triggerGeminiChampSelect(state: ChampSelectState, force: boolean): Promise<void> {
-    const res = await this.gemini.refineChampSelect(state, force);
+    const res = await this.gemini.refineChampSelect(state, this.ddragon.getPatch(), force);
     if (!res) {
       this.emitStatusIfChanged();
       return;
@@ -650,14 +755,12 @@ export class VerdantOrchestrator {
     this.coachInsight = res.insight;
     this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, res.insight);
 
-    // Recompute votes with Gemini refinements applied
     if (this.champSelectState) {
       const bannedSet = new Set([
         ...this.champSelectState.bans.myTeamBans,
         ...this.champSelectState.bans.theirTeamBans,
       ]);
       const { votes, compSummary } = computeChampSelectVotes({
-        championPool: this.settings.championPool,
         localRole: this.champSelectState.localRole,
         localChampionId: this.champSelectState.localChampionId,
         myTeam: this.champSelectState.myTeam,
@@ -672,87 +775,58 @@ export class VerdantOrchestrator {
     this.emitStatusIfChanged();
   }
 
-  private async refreshMockState(): Promise<void> {
-    if (!this.mockMode) return;
+  private buildBaselineTierList(role: Role, elo: string): TierListState {
+    const patch = this.ddragon.getPatch();
+    const roleChamps = CHAMPION_META_DB.filter((c) => c.roles.includes(role));
+    const tiers: TierListEntry['tier'][] = ['S+', 'S+', 'S', 'S', 'S', 'A', 'A', 'A', 'B', 'B', 'C'];
+    const entries: TierListEntry[] = roleChamps.slice(0, 15).map((c, i) => ({
+      championId: c.id,
+      championKey: c.key,
+      championName: c.name,
+      role,
+      tier: tiers[Math.min(i, tiers.length - 1)],
+      winRate: Math.round((52.4 - i * 0.35) * 10) / 10,
+      pickRate: Math.round((9.2 - i * 0.4) * 10) / 10,
+      banRate: Math.round((11.5 - i * 0.6) * 10) / 10,
+      trend: i < 3 ? 'up' : i > 9 ? 'down' : 'stable',
+      counters: c.strugglesAgainst.slice(0, 3),
+      summary:
+        c.antiTank >= 2
+          ? 'High frontline shred and skirmish agency.'
+          : c.hardCc >= 2
+          ? 'Reliable teamfight lockdown and engage.'
+          : 'Consistent lane priority and scaling.',
+    }));
 
-    if (this.mockSim.isChampSelectScenario()) {
-      this.liveGameState = null;
-      this.emitIfDiff(IPC_CHANNELS.GAME_STATE_UPDATE, null);
-
-      const mockDraft = this.mockSim.getMockDraft();
-      const bannedSet = new Set([...mockDraft.myTeamBans, ...mockDraft.theirTeamBans]);
-      const { votes, compSummary } = computeChampSelectVotes({
-        championPool: this.settings.championPool,
-        localRole: mockDraft.localRole,
-        localChampionId: mockDraft.localChampionId,
-        myTeam: mockDraft.myTeam,
-        theirTeam: mockDraft.theirTeam,
-        bannedIds: bannedSet,
-        ddragon: this.ddragon,
-        geminiAdjustments: this.geminiDraftAdjustments,
-      });
-
-      this.champSelectState = {
-        active: true,
-        phase: mockDraft.phase,
-        timeLeftInPhaseSec: mockDraft.timeLeftInPhaseSec,
-        localCellId: mockDraft.myTeam.find((m) => m.isLocalPlayer)?.cellId ?? 0,
-        localRole: mockDraft.localRole,
-        localChampionId: mockDraft.localChampionId,
-        localChampionName: mockDraft.localChampionName,
-        localChampionKey: mockDraft.localChampionKey,
-        localLockedIn: mockDraft.localLockedIn,
-        myTeam: mockDraft.myTeam,
-        theirTeam: mockDraft.theirTeam,
-        bans: {
-          myTeamBans: mockDraft.myTeamBans,
-          theirTeamBans: mockDraft.theirTeamBans,
-          myTeamBanNames: mockDraft.myTeamBans.map((id) => this.ddragon.getChampionById(id)?.name ?? `#${id}`),
-          theirTeamBanNames: mockDraft.theirTeamBans.map((id) => this.ddragon.getChampionById(id)?.name ?? `#${id}`),
-        },
-        votes,
-        compSummary,
-      };
-
-      this.emitIfDiff(IPC_CHANNELS.CHAMP_SELECT_UPDATE, this.champSelectState);
-
-      await this.syncRuneBuildPresetsForChampion({
-        championId: mockDraft.localChampionId,
-        championName: mockDraft.localChampionName,
-        championKey: mockDraft.localChampionKey,
-        role: mockDraft.localRole,
-        compSummary,
-        shouldAutoPush: mockDraft.localLockedIn,
-      });
-
-      this.coachInsight = this.gemini.buildDeterministicChampSelectInsight(this.champSelectState);
-      this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, this.coachInsight);
-      this.emitStatusIfChanged();
-      return;
-    }
-
-    // Mock Live Game Scenario
-    this.champSelectState = null;
-    this.emitIfDiff(IPC_CHANNELS.CHAMP_SELECT_UPDATE, null);
-    const raw = this.mockSim.getMockLiveGame();
-    await this.processLiveGameData(raw);
-    this.emitStatusIfChanged();
+    return {
+      patch,
+      role,
+      elo,
+      source: 'baseline',
+      loading: false,
+      error: null,
+      entries,
+      sources: [],
+      updatedAt: Date.now(),
+    };
   }
 
-  public async handleCommand(command: ClientCommand): Promise<{ ok: boolean; error?: string }> {
+  public async handleCommand(command: ClientCommand): Promise<CommandResult> {
     try {
       switch (command.type) {
         case 'select-rune-preset': {
           if (!this.runeBuildState) return { ok: false, error: 'No champion active' };
-          const idx = command.index;
-          const preset = this.runeBuildState.presets[idx];
+          const preset = this.runeBuildState.presets[command.index];
           if (!preset) return { ok: false, error: 'Invalid preset index' };
 
-          // Keep manual summoner override if set, otherwise adopt preset's optimal summoners
           const nextSumms = this.runeBuildState.manualSummonerOverride
             ? {
-                spell1: this.ddragon.getSummonerSpell(this.runeBuildState.manualSummonerOverride.spell1Id),
-                spell2: this.ddragon.getSummonerSpell(this.runeBuildState.manualSummonerOverride.spell2Id),
+                spell1: this.ddragon.getSummonerSpell(
+                  this.runeBuildState.manualSummonerOverride.spell1Id
+                ),
+                spell2: this.ddragon.getSummonerSpell(
+                  this.runeBuildState.manualSummonerOverride.spell2Id
+                ),
               }
             : {
                 spell1: preset.summoners.spell1,
@@ -761,19 +835,13 @@ export class VerdantOrchestrator {
 
           this.runeBuildState = {
             ...this.runeBuildState,
-            activePresetIndex: idx,
+            activePresetIndex: command.index,
             manualPresetOverride: true,
             activeSummoners: nextSumms,
           };
           this.emitIfDiff(IPC_CHANNELS.RUNE_BUILD_STATE, this.runeBuildState);
 
-          // Selecting any option immediately pushes runes + summoners + paired generic build
           await this.executeLcuPush(preset, nextSumms.spell1.id, nextSumms.spell2.id);
-
-          // If in live game (or mock live game), recalculate dynamic recommendations from the newly paired baseline build!
-          if (this.mockMode && !this.mockSim.isChampSelectScenario()) {
-            await this.processLiveGameData(this.mockSim.getMockLiveGame());
-          }
           return { ok: true };
         }
 
@@ -809,7 +877,7 @@ export class VerdantOrchestrator {
         }
 
         case 'reset-overrides': {
-          if (!this.runeBuildState) return { ok: true };
+          if (!this.runeBuildState) return { ok: false, error: 'No champion active' };
           const defaultPreset = this.runeBuildState.presets[0];
           this.runeBuildState = {
             ...this.runeBuildState,
@@ -831,58 +899,56 @@ export class VerdantOrchestrator {
         }
 
         case 'push-now': {
-          if (!this.runeBuildState) return { ok: false, error: 'No active preset' };
+          if (!this.runeBuildState) return { ok: false, error: 'No champion active' };
           const preset = this.runeBuildState.presets[this.runeBuildState.activePresetIndex];
           const { spell1, spell2 } = this.runeBuildState.activeSummoners;
           await this.executeLcuPush(preset, spell1.id, spell2.id);
           return { ok: true };
         }
 
-        case 'toggle-mock': {
-          this.mockMode = command.enabled;
-          this.lastAutoPushedKey = '';
-          if (this.mockMode) {
-            await this.refreshMockState();
-          } else {
-            this.champSelectState = null;
-            this.liveGameState = null;
-            this.runeBuildState = null;
-            this.coachInsight = null;
-            this.emitIfDiff(IPC_CHANNELS.CHAMP_SELECT_UPDATE, null);
-            this.emitIfDiff(IPC_CHANNELS.GAME_STATE_UPDATE, null);
-            this.emitIfDiff(IPC_CHANNELS.RUNE_BUILD_STATE, null);
-            this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, null);
-            this.emitStatusIfChanged();
+        case 'champ-select-action': {
+          if (!this.champSelectState?.active) {
+            return { ok: false, error: 'Not currently in Champ Select' };
           }
-          return { ok: true };
-        }
-
-        case 'set-mock-scenario': {
-          this.mockSim.setScenario(command.scenario as MockScenarioId);
-          this.mockMode = true;
-          this.lastAutoPushedKey = '';
-          await this.refreshMockState();
-          return { ok: true };
-        }
-
-        case 'mock-select-champion': {
-          this.mockSim.selectChampion(command.championName, Boolean(command.lockIn));
-          if (!this.mockMode) this.mockMode = true;
-          await this.refreshMockState();
-          return { ok: true };
-        }
-
-        case 'mock-adjust-gold': {
-          this.mockSim.adjustGold(command.delta);
-          if (this.mockMode && !this.mockSim.isChampSelectScenario()) {
-            await this.refreshMockState();
+          if (command.actionType === 'ban') {
+            if (this.champSelectState.activeBanActionId === null) {
+              return { ok: false, error: 'No active ban action available right now' };
+            }
+            const res = await this.lcu.performChampSelectAction(
+              this.champSelectState.activeBanActionId,
+              command.championId,
+              true
+            );
+            void this.pollChampSelect();
+            return res;
           }
-          return { ok: true };
+
+          if (this.champSelectState.activePickActionId === null) {
+            return { ok: false, error: 'No active pick action available right now' };
+          }
+          const completed = command.actionType === 'pick';
+          const res = await this.lcu.performChampSelectAction(
+            this.champSelectState.activePickActionId,
+            command.championId,
+            completed
+          );
+          void this.pollChampSelect();
+          return res;
         }
 
         case 'toggle-overlay': {
           this.overlayMode = this.onToggleOverlay();
           this.emitStatusIfChanged();
+          return { ok: true };
+        }
+
+        case 'window-control': {
+          this.onWindowControl(command.action);
+          return { ok: true };
+        }
+
+        case 'restart-app': {
+          this.onRestartApp();
           return { ok: true };
         }
 
@@ -892,39 +958,259 @@ export class VerdantOrchestrator {
             ...command.patch,
           };
           this.saveSettings();
-          this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
-          if (this.mockMode) {
-            await this.refreshMockState();
+          if (typeof command.patch.geminiApiKey === 'string') {
+            this.gemini.setApiKey(command.patch.geminiApiKey);
           }
+          if (typeof command.patch.riotApiKey === 'string') {
+            this.riotProfile.setRiotApiKey(command.patch.riotApiKey);
+          }
+          this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
+          this.emitStatusIfChanged();
           return { ok: true };
         }
 
         case 'request-coach-refresh': {
-          if (this.champSelectState?.active) {
-            if (this.settings.geminiEnabled && this.gemini.isConfigured()) {
-              await this.triggerGeminiChampSelect(this.champSelectState, true);
-            } else {
-              this.coachInsight = this.gemini.buildDeterministicChampSelectInsight(this.champSelectState);
-              this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, this.coachInsight);
+          if (this.liveGameState?.active && this.gemini.isConfigured()) {
+            const insight = await this.gemini.coachLiveGame(
+              this.liveGameState,
+              this.ddragon.getPatch(),
+              'manual',
+              true
+            );
+            if (insight) {
+              this.coachInsight = insight;
+              this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, insight);
             }
-          } else if (this.liveGameState?.active) {
-            if (this.settings.geminiEnabled && this.gemini.isConfigured()) {
-              const insight = await this.gemini.coachLiveGame(this.liveGameState, 'manual', true);
-              if (insight) {
-                this.coachInsight = insight;
-                this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, insight);
-              }
-            } else {
-              this.coachInsight = this.gemini.buildDeterministicLiveInsight(this.liveGameState);
-              this.emitIfDiff(IPC_CHANNELS.COACH_INSIGHT, this.coachInsight);
-            }
+            this.emitStatusIfChanged();
+            return { ok: true };
           }
-          this.emitStatusIfChanged();
+          if (this.champSelectState?.active && this.gemini.isConfigured()) {
+            await this.triggerGeminiChampSelect(this.champSelectState, true);
+            return { ok: true };
+          }
+          return { ok: false, error: 'Configure Gemini API Key in Settings to run live AI search' };
+        }
+
+        case 'live-chat-ask': {
+          const text = command.message.trim();
+          if (!text) return { ok: false, error: 'Empty message' };
+          const userMsg: LiveChatMessage = {
+            id: `usr-${Date.now()}`,
+            sender: 'user',
+            kind: 'user-question',
+            gameTimeSec: this.liveGameState?.gameTimeSec ?? 0,
+            timestamp: Date.now(),
+            text,
+          };
+          this.liveChatMessages = [...this.liveChatMessages.slice(-29), userMsg];
+          this.emitIfDiff(IPC_CHANNELS.LIVE_CHAT_UPDATE, this.liveChatMessages);
+
+          const answer = await this.gemini.answerLiveGameQuestion(
+            this.liveGameState,
+            this.ddragon.getPatch(),
+            text,
+            this.liveChatMessages
+          );
+          this.liveChatMessages = [...this.liveChatMessages.slice(-29), answer];
+          this.emitIfDiff(IPC_CHANNELS.LIVE_CHAT_UPDATE, this.liveChatMessages);
+          return { ok: true, data: answer };
+        }
+
+        case 'live-chat-clear': {
+          this.liveChatMessages = [];
+          this.emitIfDiff(IPC_CHANNELS.LIVE_CHAT_UPDATE, []);
           return { ok: true };
         }
+
+        case 'profile-sync-lcu': {
+          await this.syncProfileFromLcu();
+          return { ok: true };
+        }
+
+        case 'profile-search': {
+          await this.searchRiotProfile(command.gameName, command.tagLine, command.region);
+          return { ok: true };
+        }
+
+        case 'profile-logout': {
+          this.profileState = emptyProfileState();
+          this.settings = { ...this.settings, savedRiotAccount: null };
+          this.saveSettings();
+          this.emitIfDiff(IPC_CHANNELS.PROFILE_UPDATE, this.profileState);
+          this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
+          return { ok: true };
+        }
+
+        case 'fetch-tier-list': {
+          const patch = this.ddragon.getPatch();
+          const cacheKey = `${patch}:${command.role}:${command.elo}`;
+          const cached = this.tierListCache.get(cacheKey);
+          if (cached && !command.forceRefresh) {
+            return { ok: true, data: cached };
+          }
+
+          if (this.gemini.isConfigured()) {
+            const liveRes = await this.gemini.fetchMetaTierList(
+              command.role,
+              command.elo,
+              patch,
+              this.ddragon
+            );
+            if (liveRes && liveRes.entries.length > 0) {
+              const state: TierListState = {
+                patch,
+                role: command.role,
+                elo: command.elo,
+                source: 'gemini-live',
+                loading: false,
+                error: null,
+                entries: liveRes.entries,
+                sources: liveRes.sources,
+                updatedAt: Date.now(),
+              };
+              this.tierListCache.set(cacheKey, state);
+              return { ok: true, data: state };
+            }
+          }
+
+          const baseline = this.buildBaselineTierList(command.role, command.elo);
+          this.tierListCache.set(cacheKey, baseline);
+          return { ok: true, data: baseline };
+        }
+
+        case 'analyze-match-macro': {
+          const match = this.profileState.matches.find((m) => m.matchId === command.matchId);
+          if (!match) {
+            return { ok: false, error: 'Match not found in current profile history' };
+          }
+          const report = await this.gemini.analyzeMatchMacro(
+            match,
+            this.ddragon.getPatch(),
+            this.ddragon
+          );
+          return { ok: true, data: report };
+        }
+
+        case 'analyze-draft-sim': {
+          const roles: Role[] = ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'];
+          const toMembers = (names: string[], isAlly: boolean): ChampSelectMember[] =>
+            roles.map((r, idx) => {
+              const name = names[idx] ?? '';
+              const dd = name ? this.ddragon.getChampionByName(name) : null;
+              return {
+                cellId: isAlly ? idx : idx + 5,
+                championId: dd?.id ?? 0,
+                championName: dd?.name ?? name,
+                championKey: dd?.key ?? '',
+                assignedPosition: r,
+                isLockedIn: Boolean(dd),
+                isLocalPlayer: isAlly && r === command.localRole,
+                spell1Id: 4,
+                spell2Id: 12,
+              };
+            });
+
+          const myTeam = toMembers(command.allyChamps, true);
+          const theirTeam = toMembers(command.enemyChamps, false);
+          const bannedIds = new Set<number>();
+          for (const b of command.bannedChamps) {
+            const dd = this.ddragon.getChampionByName(b);
+            if (dd?.id) bannedIds.add(dd.id);
+          }
+
+          let adjustments = new Map<string, GeminiVoteAdjustment>();
+          let insight: CoachInsight | null = null;
+
+          const baseEval = computeChampSelectVotes({
+            localRole: command.localRole,
+            localChampionId: 0,
+            myTeam,
+            theirTeam,
+            bannedIds,
+            ddragon: this.ddragon,
+          });
+
+          const simState: ChampSelectState = {
+            active: true,
+            phase: 'SIMULATION',
+            timeLeftInPhaseSec: 0,
+            localCellId: roles.indexOf(command.localRole),
+            localRole: command.localRole,
+            localChampionId: 0,
+            localChampionName: '',
+            localChampionKey: '',
+            localLockedIn: false,
+            activePickActionId: null,
+            activeBanActionId: null,
+            isMyTurnToPick: false,
+            isMyTurnToBan: false,
+            myTeam,
+            theirTeam,
+            bans: {
+              myTeamBans: Array.from(bannedIds),
+              theirTeamBans: [],
+              myTeamBanNames: command.bannedChamps.filter(Boolean),
+              theirTeamBanNames: [],
+            },
+            votes: baseEval.votes,
+            compSummary: baseEval.compSummary,
+          };
+
+          if (command.useGemini && this.gemini.isConfigured()) {
+            const gRes = await this.gemini.refineChampSelect(
+              simState,
+              this.ddragon.getPatch(),
+              true
+            );
+            if (gRes) {
+              adjustments = gRes.adjustments;
+              insight = gRes.insight;
+            }
+          }
+
+          const finalEval = computeChampSelectVotes({
+            localRole: command.localRole,
+            localChampionId: 0,
+            myTeam,
+            theirTeam,
+            bannedIds,
+            ddragon: this.ddragon,
+            geminiAdjustments: adjustments,
+          });
+
+          if (!insight) {
+            insight = this.gemini.buildDeterministicChampSelectInsight({
+              ...simState,
+              votes: finalEval.votes,
+              compSummary: finalEval.compSummary,
+            });
+          }
+
+          const result: DraftSimResult = {
+            localRole: command.localRole,
+            votes: finalEval.votes.slice(0, 12),
+            compSummary: finalEval.compSummary,
+            insight,
+          };
+          return { ok: true, data: result };
+        }
+
+        case 'explore-champion-meta': {
+          const result = await this.gemini.exploreChampionMeta(
+            command.championName,
+            command.role,
+            command.enemyName,
+            this.ddragon.getPatch(),
+            this.ddragon
+          );
+          return { ok: true, data: result };
+        }
+
+        default:
+          return { ok: false, error: 'Unknown command' };
       }
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Command error' };
+      return { ok: false, error: err instanceof Error ? err.message : 'Command failed' };
     }
   }
 }

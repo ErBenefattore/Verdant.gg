@@ -34,12 +34,9 @@ export const RuneBuildSelector: React.FC<RuneBuildSelectorProps> = ({
 
   const runeOk =
     pushStatus.runePageStatus === 'replaced' ||
-    pushStatus.runePageStatus === 'created' ||
-    pushStatus.runePageStatus === 'mock-pushed';
-  const summOk =
-    pushStatus.summonersStatus === 'pushed' || pushStatus.summonersStatus === 'mock-pushed';
-  const itemOk =
-    pushStatus.itemSetStatus === 'pushed' || pushStatus.itemSetStatus === 'mock-pushed';
+    pushStatus.runePageStatus === 'created';
+  const summOk = pushStatus.summonersStatus === 'pushed';
+  const itemOk = pushStatus.itemSetStatus === 'pushed';
 
   return (
     <section className="m3-card p-5 space-y-4">
