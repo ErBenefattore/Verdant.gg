@@ -118,6 +118,16 @@ export interface TeamCompSummary {
   enemyApCount: number;
 }
 
+export interface ChampBanCandidate {
+  championId: number;
+  championKey: string;
+  championName: string;
+  threatScore: number; // 0.1 - 5.0
+  reason: string;
+  tags: string[];
+  isAlreadyBanned: boolean;
+}
+
 export interface ChampSelectState {
   active: boolean;
   phase: string;
@@ -141,6 +151,7 @@ export interface ChampSelectState {
     theirTeamBanNames: string[];
   };
   votes: ChampVoteCandidate[];
+  banRecommendations: ChampBanCandidate[];
   compSummary: TeamCompSummary;
 }
 
@@ -646,6 +657,7 @@ export type ClientCommand =
   | { type: 'reset-overlay-positions' }
   | { type: 'update-settings'; patch: Partial<UserSettings> }
   | { type: 'request-coach-refresh' }
+  | { type: 'test-gemini-connection' }
   | { type: 'live-chat-ask'; message: string }
   | { type: 'live-chat-clear' }
   | { type: 'restart-app' }

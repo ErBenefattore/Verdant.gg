@@ -41,6 +41,13 @@ const verdantAPI: VerdantBridgeAPI = {
   onLiveChatUpdate: (cb) => createListener<LiveChatMessage[]>(IPC_CHANNELS.LIVE_CHAT_UPDATE, cb),
   onProfileUpdate: (cb) => createListener<RiotProfileState>(IPC_CHANNELS.PROFILE_UPDATE, cb),
   onSettingsUpdate: (cb) => createListener<UserSettings>(IPC_CHANNELS.SETTINGS_UPDATE, cb),
+  onOpenItemizationCoach: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on(IPC_CHANNELS.OPEN_ITEMIZATION_COACH, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.OPEN_ITEMIZATION_COACH, handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('verdantAPI', verdantAPI);

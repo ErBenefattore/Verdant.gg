@@ -168,9 +168,10 @@ export class GeminiCoachService {
   }
 
   /**
-   * Smart model cascade: tries the preferred/strongest available model first,
-   * and if a model hits 429 / quota limit, seamlessly fails over to the next
-   * high-quota Gemini model without interrupting the user.
+   * Smart model cascade with full Google Search + JSON compatibility:
+   * - Never combines `response_format` with `google_search` (which causes HTTP 400 on Gemini API).
+   * - Tries Interactions API first, and cleanly falls back to `models.generateContent` if needed.
+   * - Seamlessly fails over across models on 429 / unavailable model errors.
    */
   private async runInteraction(params: {
     task: 'heavy' | 'fast';
@@ -178,69 +179,135 @@ export class GeminiCoachService {
     input: string;
     schema: Record<string, unknown>;
     useGoogleSearch: boolean;
-  }): Promise<{ interaction: unknown; modelUsed: string } | null> {
+  }): Promise<{ interaction: unknown; text: string; modelUsed: string } | null> {
     if (!this.client) return null;
 
     const now = Date.now();
     let candidates: string[];
     if (this.modelPreference !== 'auto') {
-      // User pinned a specific model, still keep high-quota models as emergency 429 backup
       candidates = [
         this.modelPreference,
         ...FULL_CASCADE.filter((m) => m !== this.modelPreference),
       ];
     } else if (params.task === 'fast') {
-      // 1-minute live updates: start with ultra-high-quota Flash-Lite models so you never feel a limit
       candidates = [...HIGH_QUOTA_MODELS, DEFAULT_MODEL];
     } else {
-      // Draft, Tier List, Macro Coach, On-Demand Chat: start with frontier Gemini 4 Hydrogen, auto-failover on 429
       candidates = [...FULL_CASCADE];
     }
 
-    // Prefer models not currently in 429 cooldown
     const ready = candidates.filter((m) => (this.modelCooldownUntil.get(m) ?? 0) <= now);
     const ordered = ready.length > 0 ? ready : candidates;
 
+    const jsonReminder = `\n\nIMPORTANT: Return ONLY a single valid JSON object matching this JSON schema (no prose outside JSON):\n${JSON.stringify(params.schema)}`;
+    let lastErrMsg = 'Gemini request failed';
+
     for (const model of ordered) {
-      const attempts = params.useGoogleSearch ? [true, false] : [false];
-      for (const withSearch of attempts) {
+      const searchModes = params.useGoogleSearch ? [true, false] : [false];
+      for (const withSearch of searchModes) {
+        // 1. Try Interactions API (without conflicting response_format when google_search is enabled)
         try {
           const interaction = await this.client.interactions.create({
             model,
             store: false,
             ...(withSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
-            system_instruction: params.systemInstruction,
+            system_instruction: withSearch
+              ? `${params.systemInstruction}${jsonReminder}`
+              : params.systemInstruction,
             input: params.input,
-            response_mime_type: 'application/json',
-            response_format: params.schema,
+            ...(!withSearch
+              ? {
+                  response_mime_type: 'application/json',
+                  response_format: params.schema,
+                }
+              : {}),
           });
-          this.lastUsedModel = model;
-          this.lastError = null;
-          return { interaction, modelUsed: model };
+          const text = extractInteractionText(interaction);
+          if (text) {
+            this.lastUsedModel = model;
+            this.lastError = null;
+            return { interaction, text, modelUsed: model };
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          lastErrMsg = msg;
+          const isAuthErr = msg.includes('401') || msg.includes('403') || msg.includes('API_KEY');
+          if (isAuthErr) {
+            this.lastError = `Invalid Gemini API Key: ${msg.slice(0, 120)}`;
+            return null;
+          }
+        }
+
+        // 2. Fallback to models.generateContent (works across all @google/genai 1.x+ versions & Google AI Studio keys)
+        try {
+          const response = await this.client.models.generateContent({
+            model,
+            contents: params.input,
+            config: {
+              systemInstruction: withSearch
+                ? `${params.systemInstruction}${jsonReminder}`
+                : params.systemInstruction,
+              ...(withSearch
+                ? { tools: [{ googleSearch: {} }] }
+                : { responseMimeType: 'application/json' }),
+            },
+          });
+          const text = response.text?.trim() ?? '';
+          if (text) {
+            this.lastUsedModel = model;
+            this.lastError = null;
+            return { interaction: response, text, modelUsed: model };
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastErrMsg = msg;
+          const isAuthErr = msg.includes('401') || msg.includes('403') || msg.includes('API_KEY');
+          if (isAuthErr) {
+            this.lastError = `Invalid Gemini API Key: ${msg.slice(0, 120)}`;
+            return null;
+          }
           const isRateLimit =
             msg.includes('429') ||
             msg.includes('RESOURCE_EXHAUSTED') ||
             msg.toLowerCase().includes('quota');
           if (isRateLimit) {
-            // If Google Search grounding itself triggered the quota error, retry same model without search;
-            // otherwise cool down this model for 65s and move to the next model in the cascade!
-            if (withSearch) {
-              continue;
-            }
+            if (withSearch) continue;
             this.modelCooldownUntil.set(model, Date.now() + 65_000);
             break;
           }
-          // Non-rate-limit error (e.g. model unavailable): try next model
-          this.lastError = msg.slice(0, 120);
-          break;
+          // Model not found or unsupported — move to next model in cascade
+          if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
+            break;
+          }
         }
       }
     }
 
-    this.lastError = 'All Gemini models temporarily rate-limited — local fallback active';
+    this.lastError = lastErrMsg.slice(0, 160);
     return null;
+  }
+
+  /**
+   * Explicit connectivity check triggered from Settings -> Test Connection.
+   */
+  public async testConnection(): Promise<{ ok: boolean; model?: string; error?: string }> {
+    if (!this.client) {
+      return { ok: false, error: 'No Gemini API Key configured.' };
+    }
+    const res = await this.runInteraction({
+      task: 'heavy',
+      useGoogleSearch: true,
+      systemInstruction: 'Return JSON {"status":"ok","note":"connected"}',
+      input: 'Ping test for current League of Legends patch.',
+      schema: {
+        type: 'object',
+        properties: { status: { type: 'string' }, note: { type: 'string' } },
+        required: ['status'],
+      },
+    });
+    if (res) {
+      return { ok: true, model: res.modelUsed };
+    }
+    return { ok: false, error: this.lastError ?? 'Could not reach Gemini API.' };
   }
 
   public getLastError(): string | null {
@@ -327,9 +394,7 @@ CRITICAL RULES:
         schema,
       });
       if (!res) return null;
-      const { interaction, modelUsed } = res;
-
-      const rawText = extractInteractionText(interaction);
+      const { interaction, text: rawText, modelUsed } = res;
       if (!rawText) return null;
 
       const parsed = parseJsonSafe<GeminiChampSelectResponse>(rawText);
@@ -439,9 +504,7 @@ Give one crisp next-buy / situational pivot call and 2-3 high-impact tactical bu
         schema,
       });
       if (!res) return null;
-      const { interaction, modelUsed } = res;
-
-      const rawText = extractInteractionText(interaction);
+      const { interaction, text: rawText, modelUsed } = res;
       if (!rawText) return null;
       const parsed = parseJsonSafe<GeminiLiveCoachResponse>(rawText);
       if (!parsed) return null;
@@ -518,9 +581,7 @@ Valid tiers: "S+", "S", "A", "B", "C". Valid trends: "up", "stable", "down".`,
         schema,
       });
       if (!res) return null;
-      const { interaction } = res;
-
-      const rawText = extractInteractionText(interaction);
+      const { interaction, text: rawText } = res;
       if (!rawText) return null;
       const parsed = parseJsonSafe<{
         entries: Array<{
@@ -632,8 +693,7 @@ Score each pillar strictly from 0.1 to 5.0 and give concise, brutally honest, hi
           schema,
         });
         const interaction = res?.interaction;
-
-        const rawText = extractInteractionText(interaction);
+        const rawText = res?.text ?? null;
         const parsed = rawText ? parseJsonSafe<Partial<MacroReviewReport>>(rawText) : null;
         if (parsed && parsed.headline) {
           const clamp = (v?: number) =>
@@ -764,8 +824,7 @@ Never reference outdated seasons or removed items. Be concise and concrete.`,
           schema,
         });
         const interaction = res?.interaction;
-
-        const rawText = extractInteractionText(interaction);
+        const rawText = res?.text ?? null;
         const parsed = rawText ? parseJsonSafe<Partial<MetaExplorerResult>>(rawText) : null;
         if (parsed && parsed.summary) {
           return {
@@ -868,8 +927,7 @@ Give a crisp 1-minute live update (1 short sentence + 2 concise tactical bullets
           schema,
         });
         const interaction = res?.interaction;
-
-        const rawText = extractInteractionText(interaction);
+        const rawText = res?.text ?? null;
         const parsed = rawText ? parseJsonSafe<{ text: string; bullets?: string[] }>(rawText) : null;
         if (parsed?.text) {
           return {
@@ -975,8 +1033,7 @@ Answer the player's question directly, concisely, and accurately using the live 
           schema,
         });
         const interaction = res?.interaction;
-
-        const rawText = extractInteractionText(interaction);
+        const rawText = res?.text ?? null;
         const parsed = rawText ? parseJsonSafe<{ text: string; bullets?: string[] }>(rawText) : null;
         if (parsed?.text) {
           return {

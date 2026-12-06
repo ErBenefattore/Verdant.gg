@@ -487,7 +487,7 @@ export class VerdantOrchestrator {
       Math.round((session.timer?.adjustedTimeLeftInPhase ?? 0) / 1000)
     );
 
-    const { votes, compSummary } = computeChampSelectVotes({
+    const { votes, banRecommendations, compSummary } = computeChampSelectVotes({
       localRole,
       localChampionId,
       myTeam,
@@ -522,6 +522,7 @@ export class VerdantOrchestrator {
         ),
       },
       votes,
+      banRecommendations,
       compSummary,
     };
 
@@ -809,7 +810,7 @@ export class VerdantOrchestrator {
         ...this.champSelectState.bans.myTeamBans,
         ...this.champSelectState.bans.theirTeamBans,
       ]);
-      const { votes, compSummary } = computeChampSelectVotes({
+      const { votes, banRecommendations, compSummary } = computeChampSelectVotes({
         localRole: this.champSelectState.localRole,
         localChampionId: this.champSelectState.localChampionId,
         myTeam: this.champSelectState.myTeam,
@@ -818,7 +819,12 @@ export class VerdantOrchestrator {
         ddragon: this.ddragon,
         geminiAdjustments: this.geminiDraftAdjustments,
       });
-      this.champSelectState = { ...this.champSelectState, votes, compSummary };
+      this.champSelectState = {
+        ...this.champSelectState,
+        votes,
+        banRecommendations,
+        compSummary,
+      };
       this.emitIfDiff(IPC_CHANNELS.CHAMP_SELECT_UPDATE, this.champSelectState);
     }
     this.emitStatusIfChanged();
@@ -1122,6 +1128,14 @@ export class VerdantOrchestrator {
           return { ok: false, error: 'Configure Gemini API Key in Settings to run live AI search' };
         }
 
+        case 'test-gemini-connection': {
+          const result = await this.gemini.testConnection();
+          this.emitStatusIfChanged();
+          return result.ok
+            ? { ok: true, data: { model: result.model } }
+            : { ok: false, error: result.error };
+        }
+
         case 'live-chat-ask': {
           const text = command.message.trim();
           if (!text) return { ok: false, error: 'Empty message' };
@@ -1284,6 +1298,7 @@ export class VerdantOrchestrator {
               theirTeamBanNames: [],
             },
             votes: baseEval.votes,
+            banRecommendations: baseEval.banRecommendations,
             compSummary: baseEval.compSummary,
           };
 

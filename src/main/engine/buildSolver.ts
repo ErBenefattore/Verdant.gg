@@ -233,9 +233,56 @@ export function solveDynamicLiveBuild(params: {
     });
   }
 
-  // 2. Active Rune Set Baseline Core Progression
-  if (baselineBuild) {
-    baselineBuild.core.forEach((coreItem, idx) => {
+  // 2. Active Rune Set Baseline Core Progression (Matchup-aware Bami's upgrade: Sunfire Aegis -> Hollow Radiance vs AP!)
+  const selfPos = (selfPlayer?.position ?? '').toUpperCase();
+  const enemyLaneOpponent = enemiesRaw.find(
+    (e) => selfPos && (e.position ?? '').toUpperCase() === selfPos
+  );
+  const laneOppMeta = enemyLaneOpponent ? findChampionMetaByName(enemyLaneOpponent.championName) : undefined;
+  const laneOppIsAp =
+    laneOppMeta?.damage === 'AP' ||
+    (enemyLaneOpponent ? (enemyTeam.find((t) => t.championName === enemyLaneOpponent.championName)?.threatTags.includes('AP Threat') ?? false) : false);
+  const preferMrBami = isTankChamp && (laneOppIsAp || apThreatRatio >= 0.48);
+
+  // Adapt baselineBuild itself so the Linear Build Path strip ALSO shows Hollow Radiance vs AP instead of Sunfire Aegis!
+  const adaptedBaselineBuild: GenericBuildPlan | null = baselineBuild
+    ? {
+        ...baselineBuild,
+        boots:
+          preferMrBami && baselineBuild.boots.id === 3047
+            ? {
+                id: 3111,
+                name: ddragon.getItemName(3111, "Mercury's Treads"),
+                gold: ddragon.getItemGold(3111, 1200),
+                reason: `Swapped to Mercury's Treads vs ${enemyLaneOpponent?.championName ?? 'AP threat'}`,
+              }
+            : baselineBuild.boots,
+        core: baselineBuild.core.map((c) => {
+          if (preferMrBami && c.id === 3068) {
+            return {
+              ...c,
+              id: 6664,
+              name: ddragon.getItemName(6664, 'Hollow Radiance'),
+              gold: ddragon.getItemGold(6664, 2800),
+              reason: `Hollow Radiance (MR + waveclear) beats Sunfire Aegis vs ${enemyLaneOpponent?.championName ?? 'AP lane/comp'}`,
+            };
+          }
+          if (!preferMrBami && isTankChamp && !laneOppIsAp && adThreatRatio >= 0.65 && c.id === 6664) {
+            return {
+              ...c,
+              id: 3068,
+              name: ddragon.getItemName(3068, 'Sunfire Aegis'),
+              gold: ddragon.getItemGold(3068, 2700),
+              reason: 'Sunfire Aegis (Armor + burn) vs heavy AD team',
+            };
+          }
+          return c;
+        }),
+      }
+    : null;
+
+  if (adaptedBaselineBuild) {
+    adaptedBaselineBuild.core.forEach((coreItem, idx) => {
       if (ownedItemIds.has(coreItem.id)) return;
       const cost = ddragon.getItemGold(coreItem.id, coreItem.gold);
       const baseScore = 96 - idx * 8;
@@ -246,7 +293,7 @@ export function solveDynamicLiveBuild(params: {
         score: baseScore,
         category: 'next-buy',
         reason: coreItem.reason ?? `Core #${idx + 1} from active rune build`,
-        counterTags: ['Core Baseline'],
+        counterTags: [preferMrBami && coreItem.id === 6664 ? 'Anti-AP Core' : 'Core Baseline'],
       });
 
       // Suggest key component if first unowned core item isn't affordable yet
@@ -483,7 +530,7 @@ export function solveDynamicLiveBuild(params: {
       apThreatRatio,
       highPriorityThreats: highThreats,
     },
-    baselineBuild,
+    baselineBuild: adaptedBaselineBuild,
     recommendations: topRecs,
     nextRecallPlan: {
       headline: recallHeadline,

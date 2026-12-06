@@ -50,6 +50,18 @@ export const App: React.FC = () => {
     }
   }, [liveGame?.active, champSelect?.active]);
 
+  // Global in-game Alt+I shortcut opens Itemization & Coach Settings directly
+  useEffect(() => {
+    if (!window.verdantAPI?.onOpenItemizationCoach) return;
+    return window.verdantAPI.onOpenItemizationCoach(() => {
+      if (liveGame?.active || champSelect?.active) {
+        setActiveTab('live');
+      } else {
+        setSettingsOpen(true);
+      }
+    });
+  }, [liveGame?.active, champSelect?.active]);
+
   const isOverlayWindow =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('view') === 'overlay';

@@ -265,6 +265,19 @@ app.whenReady().then(async () => {
     });
   });
 
+  // Alt+I brings up the Itemization & Coach view/settings directly from in-game
+  globalShortcut.register('Alt+I', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      mainWindow = createMainWindow();
+    }
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send(IPC_CHANNELS.OPEN_ITEMIZATION_COACH);
+  });
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       mainWindow = createMainWindow();

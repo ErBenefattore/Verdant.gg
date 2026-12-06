@@ -78,6 +78,8 @@ export const ChampSelectView: React.FC<ChampSelectViewProps> = ({
 
   const canHoverOrPick = champSelect.activePickActionId !== null;
   const canBan = champSelect.activeBanActionId !== null;
+  const showBanPanel =
+    (champSelect.isMyTurnToBan || canBan) && (champSelect.banRecommendations?.length ?? 0) > 0;
 
   return (
     <div className="mx-auto max-w-[1320px] space-y-4">
@@ -223,16 +225,74 @@ export const ChampSelectView: React.FC<ChampSelectViewProps> = ({
 
       {/* Main Split: All-Champion Meta Recommendations + Direct Pick/Ban & Runes */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        {/* Left: All-Champion Meta Votes + Direct Pick/Ban */}
-        <section className="xl:col-span-5 v-panel p-4 space-y-3">
+        {/* Left: Dedicated Ban Recommendations (Ban Phase) + Click-to-Lock Pick Recommendations */}
+        <section className="xl:col-span-5 space-y-4">
+          {/* Separate Ban Recommendations Panel (respects ally pre-selects!) */}
+          {showBanPanel && (
+            <div className="v-panel p-4 space-y-3 border-v-loss/40">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="flex items-center gap-2 text-sm font-bold text-red-300">
+                    <Ban className="h-4 w-4 text-v-loss" />
+                    Recommended Bans (Click to Ban)
+                  </h2>
+                  <p className="text-[11px] text-v-muted">
+                    Counters your lane & protects your team&apos;s pre-selected picks
+                  </p>
+                </div>
+                <span className="rounded bg-v-loss/15 border border-v-loss/40 px-2 py-0.5 font-mono text-[10px] text-red-300">
+                  BAN PHASE
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {champSelect.banRecommendations.map((ban) => (
+                  <button
+                    key={`ban-${ban.championId}`}
+                    type="button"
+                    onClick={() =>
+                      onDispatch({
+                        type: 'champ-select-action',
+                        actionType: 'ban',
+                        championId: ban.championId,
+                      })
+                    }
+                    className="text-left rounded-md border border-v-loss/35 bg-v-loss/[0.07] hover:bg-v-loss/20 hover:border-v-loss/70 p-2.5 flex items-center gap-2.5 transition-colors cursor-pointer"
+                  >
+                    <img
+                      src={getDDragonChampionIcon(patch, ban.championKey)}
+                      alt={ban.championName}
+                      className="h-9 w-9 rounded border border-v-loss/40 object-cover shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold text-v-text truncate">
+                          {ban.championName}
+                        </span>
+                        <span className="font-mono text-[10px] font-bold text-red-300">
+                          {ban.threatScore.toFixed(1)}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-v-muted truncate">{ban.reason}</div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Pick Recommendations Panel (Click card directly to Lock In!) */}
+          <div className="v-panel p-4 space-y-3">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="flex items-center gap-2 text-sm font-bold text-v-text">
                 <Crown className="h-4 w-4 text-v-accent" />
-                Patch {patch} Meta Recommendations
+                Patch {patch} Pick Recommendations
               </h2>
               <p className="text-[11px] text-v-muted">
-                All viable {champSelect.localRole} champions ranked by live meta & draft synergy
+                {canHoverOrPick
+                  ? `Click any champion card to Lock In for ${champSelect.localRole}`
+                  : `Comp-aware ${champSelect.localRole} picks ranked by live meta & matchups`}
               </p>
             </div>
             <span className="rounded bg-v-elevated border border-v-border px-2 py-0.5 font-mono text-[10px] text-v-accent">
@@ -324,16 +384,27 @@ export const ChampSelectView: React.FC<ChampSelectViewProps> = ({
           <div className="space-y-2 max-h-[62vh] overflow-y-auto pr-1">
             {champSelect.votes.slice(0, 14).map((cand) => {
               const unavailable = cand.isBanned || cand.isPicked;
+              const clickableToLock = !unavailable && cand.championId > 0 && canHoverOrPick;
               return (
                 <div
                   key={cand.championName}
+                  onClick={() => {
+                    if (clickableToLock) {
+                      onDispatch({
+                        type: 'champ-select-action',
+                        actionType: 'pick',
+                        championId: cand.championId,
+                      });
+                    }
+                  }}
+                  title={clickableToLock ? `Click to Lock In ${cand.championName}` : undefined}
                   className={`rounded-md p-3 border transition-colors ${
                     cand.isHovered
                       ? 'bg-v-accent/10 border-v-accent/60'
                       : unavailable
                       ? 'bg-v-card/50 border-v-border/40 opacity-45'
-                      : 'bg-v-card border-v-border hover:border-v-border-strong'
-                  }`}
+                      : 'bg-v-card border-v-border hover:border-v-accent/60'
+                  } ${clickableToLock ? 'cursor-pointer' : ''}`}
                 >
                   <div className="flex items-center gap-3">
                     <img
@@ -382,33 +453,35 @@ export const ChampSelectView: React.FC<ChampSelectViewProps> = ({
 
                       <p className="mt-1 text-[11px] text-v-muted line-clamp-1">{cand.reason}</p>
 
-                      {/* Direct Pick / Hover / Ban Action Buttons */}
+                      {/* Direct Hover / Lock In / Ban Action Buttons */}
                       {!unavailable && cand.championId > 0 && (canHoverOrPick || canBan) && (
                         <div className="mt-2 flex items-center gap-1.5">
                           {canHoverOrPick && (
                             <>
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={(e) => {
+                                  e.stopPropagation();
                                   onDispatch({
                                     type: 'champ-select-action',
                                     actionType: 'hover',
                                     championId: cand.championId,
-                                  })
-                                }
+                                  });
+                                }}
                                 className="rounded border border-v-border bg-v-elevated px-2 py-0.5 text-[10px] font-medium text-v-text hover:border-v-accent transition-colors"
                               >
                                 Hover
                               </button>
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={(e) => {
+                                  e.stopPropagation();
                                   onDispatch({
                                     type: 'champ-select-action',
                                     actionType: 'pick',
                                     championId: cand.championId,
-                                  })
-                                }
+                                  });
+                                }}
                                 className="inline-flex items-center gap-1 rounded bg-v-accent px-2 py-0.5 text-[10px] font-bold text-[#042f2e] hover:bg-v-accent-hover transition-colors"
                               >
                                 <Check className="h-3 w-3" />
@@ -419,13 +492,14 @@ export const ChampSelectView: React.FC<ChampSelectViewProps> = ({
                           {canBan && (
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 onDispatch({
                                   type: 'champ-select-action',
                                   actionType: 'ban',
                                   championId: cand.championId,
-                                })
-                              }
+                                });
+                              }}
                               className="inline-flex items-center gap-1 rounded border border-v-loss/40 bg-v-loss/15 px-2 py-0.5 text-[10px] font-semibold text-red-300 hover:bg-v-loss/25 transition-colors"
                             >
                               <Ban className="h-2.5 w-2.5" />
@@ -439,6 +513,7 @@ export const ChampSelectView: React.FC<ChampSelectViewProps> = ({
                 </div>
               );
             })}
+          </div>
           </div>
         </section>
 

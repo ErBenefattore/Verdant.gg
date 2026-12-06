@@ -1082,16 +1082,31 @@ export function generateThreeRuneBuildPresets(params: {
       compSummary
     );
 
+    const enemyApHeavy = Boolean(
+      compSummary && compSummary.enemyApCount >= Math.max(2, compSummary.enemyAdCount)
+    );
+
     const genericBuild: GenericBuildPlan = {
       starter: starterItems,
       boots,
-      core: tpl.core.map((c) => ({
-        id: c.id,
-        name: ddragon.getItemName(c.id, c.name),
-        gold: ddragon.getItemGold(c.id, c.gold),
-        reason: c.reason,
-        priority: 'core',
-      })),
+      core: tpl.core.map((c) => {
+        if (enemyApHeavy && c.id === 3068) {
+          return {
+            id: 6664,
+            name: ddragon.getItemName(6664, 'Hollow Radiance'),
+            gold: ddragon.getItemGold(6664, 2800),
+            reason: 'Hollow Radiance (MR + waveclear) vs AP threats',
+            priority: 'core',
+          };
+        }
+        return {
+          id: c.id,
+          name: ddragon.getItemName(c.id, c.name),
+          gold: ddragon.getItemGold(c.id, c.gold),
+          reason: c.reason,
+          priority: 'core',
+        };
+      }),
       situational: tpl.situational.map((s) => ({
         id: s.id,
         name: ddragon.getItemName(s.id, s.name),

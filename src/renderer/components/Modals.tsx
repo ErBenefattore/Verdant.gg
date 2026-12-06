@@ -94,11 +94,13 @@ export const QrPairingModal: React.FC<QrModalProps> = ({ open, status, onClose }
   );
 };
 
+import type { CommandResult } from '../../shared/ipc';
+
 interface SettingsModalProps {
   open: boolean;
   status: ConnectionStatus;
   settings: UserSettings;
-  onDispatch: (cmd: ClientCommand) => void;
+  onDispatch: <T = unknown>(cmd: ClientCommand) => Promise<CommandResult<T>> | void;
   onClose: () => void;
 }
 
@@ -112,14 +114,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [geminiKey, setGeminiKey] = useState(settings.geminiApiKey ?? '');
   const [riotKey, setRiotKey] = useState(settings.riotApiKey ?? '');
   const [savedNotice, setSavedNotice] = useState(false);
+  const [testState, setTestState] = useState<{ testing: boolean; message: string | null; ok?: boolean }>({
+    testing: false,
+    message: null,
+  });
 
   if (!open) return null;
 
   const gpuRestartNeeded = settings.hardwareAcceleration !== status.hardwareAccelerationActive;
 
-  const saveApiKeys = (e: React.FormEvent) => {
+  const saveApiKeys = async (e: React.FormEvent) => {
     e.preventDefault();
-    onDispatch({
+    await onDispatch({
       type: 'update-settings',
       patch: {
         geminiApiKey: geminiKey.trim(),
@@ -128,6 +134,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 1800);
+  };
+
+  const handleTestGemini = async () => {
+    setTestState({ testing: true, message: 'Testing live Gemini connection...' });
+    await onDispatch({
+      type: 'update-settings',
+      patch: { geminiApiKey: geminiKey.trim() },
+    });
+    const res = await onDispatch<{ model?: string }>({ type: 'test-gemini-connection' });
+    if (res && res.ok) {
+      setTestState({
+        testing: false,
+        ok: true,
+        message: `Connected! Active model: ${res.data?.model ?? 'Gemini'}`,
+      });
+    } else {
+      setTestState({
+        testing: false,
+        ok: false,
+        message: res?.error ?? status.geminiLastError ?? 'Connection failed — check API key.',
+      });
+    }
   };
 
   return (
@@ -375,7 +403,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </select>
           </div>
 
-          <div className="flex justify-end">
+          {(testState.message || status.geminiLastError) && (
+            <div
+              className={`rounded border px-2.5 py-1.5 text-[11px] font-mono ${
+                testState.ok
+                  ? 'border-v-accent/40 bg-v-accent/10 text-v-accent'
+                  : 'border-v-loss/40 bg-v-loss/10 text-red-300'
+              }`}
+            >
+              {testState.message ?? status.geminiLastError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void handleTestGemini()}
+              disabled={testState.testing || !geminiKey.trim()}
+              className="v-btn-ghost"
+            >
+              {testState.testing ? 'Testing...' : 'Test Gemini Connection'}
+            </button>
             <button type="submit" className="v-btn-accent">
               {savedNotice ? <Check className="h-3.5 w-3.5" /> : null}
               {savedNotice ? 'Keys Saved' : 'Save API Keys'}

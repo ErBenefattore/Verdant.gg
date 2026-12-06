@@ -27,6 +27,7 @@ export const IPC_CHANNELS = {
   LIVE_CHAT_UPDATE: 'live-chat-update',
   PROFILE_UPDATE: 'profile-update',
   SETTINGS_UPDATE: 'settings-update',
+  OPEN_ITEMIZATION_COACH: 'open-itemization-coach',
 } as const;
 
 export interface CommandResult<T = unknown> {
@@ -47,6 +48,7 @@ export interface VerdantBridgeAPI {
   onLiveChatUpdate: (cb: (messages: LiveChatMessage[]) => void) => () => void;
   onProfileUpdate: (cb: (profile: RiotProfileState) => void) => () => void;
   onSettingsUpdate: (cb: (settings: UserSettings) => void) => () => void;
+  onOpenItemizationCoach: (cb: () => void) => () => void;
 }
 
 declare global {
