@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DEFAULT_OVERLAY_SETTINGS,
   DEFAULT_SETTINGS,
   type AppMode,
   type ChampSelectMember,
@@ -12,6 +13,7 @@ import {
   type LcuPushStatus,
   type LiveChatMessage,
   type LiveGameState,
+  type LiveOverlayTelemetry,
   type RiotProfileState,
   type Role,
   type RuneBuildPreset,
@@ -26,6 +28,7 @@ import { CHAMPION_META_DB } from '../../shared/champions';
 import { DataDragonService } from '../services/ddragon';
 import { LcuClientService, type LcuChampSelectSession } from '../services/lcuClient';
 import { LiveClientService } from '../services/liveClient';
+import { TabKeyWatcher } from '../services/tabKeyWatcher';
 import { emptyProfileState, RiotProfileService } from '../services/riotProfile';
 import {
   computeChampSelectVotes,
@@ -33,6 +36,10 @@ import {
 } from '../engine/champSelectVoter';
 import { generateThreeRuneBuildPresets } from '../engine/runeAndBuildPresets';
 import { solveDynamicLiveBuild } from '../engine/buildSolver';
+import {
+  emptyOverlayTelemetry,
+  OverlayTelemetryTracker,
+} from '../engine/overlayTelemetry';
 import { GeminiCoachService } from '../engine/geminiCoach';
 import { MobileBridgeServer } from '../server/mobileBridge';
 
@@ -71,22 +78,27 @@ export class VerdantOrchestrator {
   private readonly hardwareAccelerationActive: boolean;
   private readonly emitToRenderer: EmitFn;
   private readonly onToggleOverlay: () => boolean;
+  private readonly onSyncOverlayWindow: (shouldShow: boolean, editMode: boolean) => void;
   private readonly onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
   private readonly onRestartApp: () => void;
 
   private readonly ddragon: DataDragonService;
   private readonly lcu: LcuClientService;
   private readonly liveClient: LiveClientService;
+  private readonly tabWatcher: TabKeyWatcher;
+  private readonly overlayTracker: OverlayTelemetryTracker;
   private readonly gemini: GeminiCoachService;
   private readonly riotProfile: RiotProfileService;
   private readonly mobileBridge: MobileBridgeServer;
 
   private settings: UserSettings;
   private overlayMode = false;
+  private overlayEditMode = false;
 
   private champSelectState: ChampSelectState | null = null;
   private runeBuildState: RuneBuildState | null = null;
   private liveGameState: LiveGameState | null = null;
+  private overlayTelemetry: LiveOverlayTelemetry = emptyOverlayTelemetry(false, false);
   private coachInsight: CoachInsight | null = null;
   private liveChatMessages: LiveChatMessage[] = [];
   private profileState: RiotProfileState = emptyProfileState();
@@ -120,6 +132,7 @@ export class VerdantOrchestrator {
     hardwareAccelerationActive: boolean;
     emitToRenderer: EmitFn;
     onToggleOverlay: () => boolean;
+    onSyncOverlayWindow: (shouldShow: boolean, editMode: boolean) => void;
     onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
     onRestartApp: () => void;
   }) {
@@ -129,6 +142,7 @@ export class VerdantOrchestrator {
     this.hardwareAccelerationActive = params.hardwareAccelerationActive;
     this.emitToRenderer = params.emitToRenderer;
     this.onToggleOverlay = params.onToggleOverlay;
+    this.onSyncOverlayWindow = params.onSyncOverlayWindow;
     this.onWindowControl = params.onWindowControl;
     this.onRestartApp = params.onRestartApp;
 
@@ -141,6 +155,14 @@ export class VerdantOrchestrator {
     this.ddragon = new DataDragonService(this.userDataPath);
     this.lcu = new LcuClientService(this.userDataPath);
     this.liveClient = new LiveClientService();
+    this.overlayTracker = new OverlayTelemetryTracker();
+    this.tabWatcher = new TabKeyWatcher((held) => {
+      this.overlayTelemetry = {
+        ...this.overlayTelemetry,
+        tabHeld: held,
+      };
+      this.emitIfDiff(IPC_CHANNELS.OVERLAY_TELEMETRY_UPDATE, this.overlayTelemetry);
+    });
     this.gemini = new GeminiCoachService(
       this.settings.geminiApiKey,
       this.settings.geminiModelPreference
@@ -165,6 +187,14 @@ export class VerdantOrchestrator {
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
+        overlay: {
+          ...DEFAULT_OVERLAY_SETTINGS,
+          ...(parsed.overlay ?? {}),
+          positions: {
+            ...DEFAULT_OVERLAY_SETTINGS.positions,
+            ...(parsed.overlay?.positions ?? {}),
+          },
+        },
       };
     } catch {
       return { ...DEFAULT_SETTINGS };
@@ -224,20 +254,23 @@ export class VerdantOrchestrator {
       });
     }, 1000);
 
-    // Live Client Data API poller (every 2s)
+    // Live Client Data API poller (every 1s for crisp overlay timers)
     this.liveGameTimer = setInterval(() => {
       if (this.tickingLive) return;
       this.tickingLive = true;
       void this.pollLiveGame().finally(() => {
         this.tickingLive = false;
       });
-    }, 2000);
+    }, 1000);
+
+    this.tabWatcher.start();
   }
 
   public async stop(): Promise<void> {
     if (this.lcuDiscoveryTimer) clearInterval(this.lcuDiscoveryTimer);
     if (this.champSelectTimer) clearInterval(this.champSelectTimer);
     if (this.liveGameTimer) clearInterval(this.liveGameTimer);
+    this.tabWatcher.stop();
     await this.mobileBridge.stop();
   }
 
@@ -281,6 +314,7 @@ export class VerdantOrchestrator {
       champSelect: this.champSelectState,
       runeBuild: this.runeBuildState,
       liveGame: this.liveGameState,
+      overlayTelemetry: this.overlayTelemetry,
       coachInsight: this.coachInsight,
       liveChat: this.liveChatMessages,
       profile: this.profileState,
@@ -628,7 +662,11 @@ export class VerdantOrchestrator {
         this.lastLiveRecallPrompted = false;
         this.lastLiveChatMinute = -1;
         this.liveChatMessages = [];
+        this.overlayTracker.reset();
+        this.overlayTelemetry = emptyOverlayTelemetry(this.tabWatcher.isHeld(), this.overlayEditMode);
+        this.onSyncOverlayWindow(false, this.overlayEditMode);
         this.emitIfDiff(IPC_CHANNELS.GAME_STATE_UPDATE, null);
+        this.emitIfDiff(IPC_CHANNELS.OVERLAY_TELEMETRY_UPDATE, this.overlayTelemetry);
         this.emitIfDiff(IPC_CHANNELS.LIVE_CHAT_UPDATE, []);
         this.emitStatusIfChanged();
       }
@@ -692,7 +730,15 @@ export class VerdantOrchestrator {
     });
 
     this.liveGameState = solved;
+    this.overlayTelemetry = this.overlayTracker.compute({
+      raw,
+      ddragon: this.ddragon,
+      tabHeld: this.tabWatcher.isHeld(),
+      editMode: this.overlayEditMode,
+    });
+    this.onSyncOverlayWindow(this.settings.overlay.enabled, this.overlayEditMode);
     this.emitIfDiff(IPC_CHANNELS.GAME_STATE_UPDATE, solved);
+    this.emitIfDiff(IPC_CHANNELS.OVERLAY_TELEMETRY_UPDATE, this.overlayTelemetry);
     this.emitStatusIfChanged();
 
     const enemyTotalKills = solved.enemyTeam.reduce((sum, e) => sum + e.kills, 0);
@@ -940,8 +986,87 @@ export class VerdantOrchestrator {
         }
 
         case 'toggle-overlay': {
-          this.overlayMode = this.onToggleOverlay();
+          this.overlayEditMode = !this.overlayEditMode;
+          this.overlayMode = this.overlayEditMode;
+          this.overlayTelemetry = {
+            ...this.overlayTelemetry,
+            editMode: this.overlayEditMode,
+          };
+          this.onSyncOverlayWindow(
+            Boolean(this.liveGameState?.active && this.settings.overlay.enabled),
+            this.overlayEditMode
+          );
+          this.emitIfDiff(IPC_CHANNELS.OVERLAY_TELEMETRY_UPDATE, this.overlayTelemetry);
           this.emitStatusIfChanged();
+          return { ok: true };
+        }
+
+        case 'set-overlay-edit-mode': {
+          this.overlayEditMode = command.enabled;
+          this.overlayMode = command.enabled;
+          this.overlayTelemetry = {
+            ...this.overlayTelemetry,
+            editMode: this.overlayEditMode,
+          };
+          this.onSyncOverlayWindow(
+            Boolean(this.liveGameState?.active && this.settings.overlay.enabled),
+            this.overlayEditMode
+          );
+          this.emitIfDiff(IPC_CHANNELS.OVERLAY_TELEMETRY_UPDATE, this.overlayTelemetry);
+          this.emitStatusIfChanged();
+          return { ok: true };
+        }
+
+        case 'update-overlay-settings': {
+          this.settings = {
+            ...this.settings,
+            overlay: {
+              ...this.settings.overlay,
+              ...command.patch,
+              positions: {
+                ...this.settings.overlay.positions,
+                ...(command.patch.positions ?? {}),
+              },
+            },
+          };
+          this.saveSettings();
+          this.onSyncOverlayWindow(
+            Boolean(this.liveGameState?.active && this.settings.overlay.enabled),
+            this.overlayEditMode
+          );
+          this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
+          return { ok: true };
+        }
+
+        case 'set-overlay-widget-pos': {
+          this.settings = {
+            ...this.settings,
+            overlay: {
+              ...this.settings.overlay,
+              positions: {
+                ...this.settings.overlay.positions,
+                [command.widget]: {
+                  x: Math.max(0, Math.min(96, Math.round(command.x * 10) / 10)),
+                  y: Math.max(0, Math.min(96, Math.round(command.y * 10) / 10)),
+                },
+              },
+            },
+          };
+          this.saveSettings();
+          this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
+          return { ok: true };
+        }
+
+        case 'reset-overlay-positions': {
+          this.settings = {
+            ...this.settings,
+            overlay: {
+              ...this.settings.overlay,
+              positions: { ...DEFAULT_OVERLAY_SETTINGS.positions },
+            },
+          };
+          this.saveSettings();
+          this.emitIfDiff(IPC_CHANNELS.SETTINGS_UPDATE, this.settings);
           return { ok: true };
         }
 

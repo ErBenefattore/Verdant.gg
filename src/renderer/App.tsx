@@ -17,6 +17,7 @@ export const App: React.FC = () => {
     champSelect,
     runeBuild,
     liveGame,
+    overlayTelemetry,
     coachInsight,
     liveChat,
     profile,
@@ -49,17 +50,21 @@ export const App: React.FC = () => {
     }
   }, [liveGame?.active, champSelect?.active]);
 
+  const isOverlayWindow =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('view') === 'overlay';
+
   const isMobileRoute =
     typeof window !== 'undefined' && window.location.pathname.startsWith('/mobile');
 
-  // 1. Compact Always-On-Top Overlay Mode (Ctrl+Shift+O)
-  if (status.overlayMode && transport === 'electron') {
+  // 1. Dedicated Full-Screen Transparent In-Game HUD Overlay Window (?view=overlay)
+  if (isOverlayWindow) {
     return (
       <OverlayHud
         status={status}
-        champSelect={champSelect}
-        runeBuild={runeBuild}
         liveGame={liveGame}
+        telemetry={overlayTelemetry}
+        overlaySettings={settings.overlay}
         onDispatch={(cmd) => void dispatch(cmd)}
       />
     );

@@ -13,6 +13,7 @@ export interface RiotLivePlayer {
   rawChampionName?: string;
   isBot: boolean;
   isDead: boolean;
+  respawnTimer?: number;
   items: RiotLiveItem[];
   level: number;
   position: string;
@@ -45,6 +46,15 @@ export interface RiotAllGameData {
     };
   };
   allPlayers: RiotLivePlayer[];
+  events?: {
+    Events?: Array<{
+      EventID: number;
+      EventName: string;
+      EventTime: number;
+      KillerName?: string;
+      DragonType?: string;
+    }>;
+  };
   gameData: {
     gameMode: string;
     gameTime: number;

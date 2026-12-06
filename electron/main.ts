@@ -6,7 +6,6 @@ import { IPC_CHANNELS } from '../src/shared/ipc';
 import type { ClientCommand, UserSettings } from '../src/shared/types';
 import { VerdantOrchestrator } from '../src/main/core/orchestrator';
 
-// Load local .env strictly in the main process (never exposed to renderer or mobile).
 const envCandidates = [
   process.env.PORTABLE_EXECUTABLE_DIR
     ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, '.env')
@@ -23,9 +22,6 @@ for (const envPath of envCandidates) {
 }
 dotenv.config();
 
-// Read GPU hardware acceleration preference synchronously BEFORE app.whenReady().
-// Default is TRUE because League of Legends is CPU-bound, so offloading Electron UI
-// compositing to the GPU keeps CPU headroom free for League.
 function readHardwareAccelPreference(): boolean {
   try {
     const settingsPath = path.join(app.getPath('userData'), 'settings.json');
@@ -46,9 +42,17 @@ if (!hardwareAccelerationActive) {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let overlayWindow: BrowserWindow | null = null;
 let orchestrator: VerdantOrchestrator | null = null;
-let isOverlayMode = false;
-let savedDesktopBounds: Electron.Rectangle | null = null;
+let overlayEditMode = false;
+
+function resolveDistDir(): string {
+  const unpackedDist = path.join(process.resourcesPath, 'app.asar.unpacked', 'dist');
+  if (app.isPackaged && fs.existsSync(path.join(unpackedDist, 'index.html'))) {
+    return unpackedDist;
+  }
+  return path.resolve(__dirname, '../../dist');
+}
 
 function resolveAppIcon(): string | undefined {
   const candidates = [
@@ -59,31 +63,36 @@ function resolveAppIcon(): string | undefined {
   return candidates.find((p) => fs.existsSync(p));
 }
 
-function createWindow(overlay: boolean): BrowserWindow {
+function loadRendererTarget(win: BrowserWindow, query = ''): void {
+  const devUrl =
+    process.env.VITE_DEV_SERVER_URL ??
+    (!app.isPackaged && process.env.NODE_ENV !== 'production' ? 'http://127.0.0.1:5173' : null);
+
+  const distHtml = path.join(resolveDistDir(), 'index.html');
+  if (devUrl) {
+    void win.loadURL(`${devUrl}${query}`).catch(() => {
+      void win.loadFile(distHtml, query ? { search: query } : undefined);
+    });
+  } else {
+    void win.loadFile(distHtml, query ? { search: query } : undefined);
+  }
+}
+
+function createMainWindow(): BrowserWindow {
   const display = screen.getPrimaryDisplay();
   const { width: screenW, height: screenH } = display.workAreaSize;
-
-  const bounds: Electron.Rectangle = overlay
-    ? {
-        width: 410,
-        height: Math.min(760, screenH - 80),
-        x: Math.max(20, screenW - 430),
-        y: 40,
-      }
-    : savedDesktopBounds ?? {
-        width: Math.min(1380, screenW - 80),
-        height: Math.min(860, screenH - 60),
-        x: Math.max(40, Math.round((screenW - Math.min(1380, screenW - 80)) / 2)),
-        y: Math.max(30, Math.round((screenH - Math.min(860, screenH - 60)) / 2)),
-      };
+  const width = Math.min(1380, screenW - 80);
+  const height = Math.min(860, screenH - 60);
 
   const win = new BrowserWindow({
-    ...bounds,
-    minWidth: overlay ? 360 : 1024,
-    minHeight: overlay ? 480 : 640,
+    width,
+    height,
+    x: Math.max(40, Math.round((screenW - width) / 2)),
+    y: Math.max(30, Math.round((screenH - height) / 2)),
+    minWidth: 1024,
+    minHeight: 640,
     frame: false,
     transparent: false,
-    alwaysOnTop: overlay,
     resizable: true,
     backgroundColor: '#0B0D0F',
     icon: resolveAppIcon(),
@@ -97,50 +106,93 @@ function createWindow(overlay: boolean): BrowserWindow {
     },
   });
 
-  // Completely strip native menu bar so pressing Alt never opens File/Edit/View...
   win.removeMenu();
   win.setMenuBarVisibility(false);
-
-  if (overlay) {
-    win.setAlwaysOnTop(true, 'screen-saver');
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  }
-
-  const devUrl =
-    process.env.VITE_DEV_SERVER_URL ??
-    (!app.isPackaged && process.env.NODE_ENV !== 'production' ? 'http://127.0.0.1:5173' : null);
-
-  const distHtml = path.join(resolveDistDir(), 'index.html');
-  if (devUrl) {
-    void win.loadURL(devUrl).catch(() => {
-      void win.loadFile(distHtml);
-    });
-  } else {
-    void win.loadFile(distHtml);
-  }
+  loadRendererTarget(win);
 
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null;
+    }
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.close();
+      overlayWindow = null;
     }
   });
 
   return win;
 }
 
-function toggleOverlayMode(): boolean {
-  if (mainWindow && !isOverlayMode) {
-    savedDesktopBounds = mainWindow.getBounds();
+function ensureOverlayWindow(): BrowserWindow {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    return overlayWindow;
   }
-  isOverlayMode = !isOverlayMode;
 
-  const oldWindow = mainWindow;
-  mainWindow = createWindow(isOverlayMode);
-  if (oldWindow && !oldWindow.isDestroyed()) {
-    oldWindow.close();
+  const display = screen.getPrimaryDisplay();
+  const { x, y, width, height } = display.bounds;
+
+  const win = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.setIgnoreMouseEvents(true, { forward: true });
+
+  loadRendererTarget(win, '?view=overlay');
+
+  win.on('closed', () => {
+    if (overlayWindow === win) {
+      overlayWindow = null;
+    }
+  });
+
+  overlayWindow = win;
+  return win;
+}
+
+function syncOverlayWindowVisibility(params: {
+  shouldShow: boolean;
+  editMode: boolean;
+}): void {
+  overlayEditMode = params.editMode;
+  if (!params.shouldShow && !params.editMode) {
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.hide();
+    }
+    return;
   }
-  orchestrator?.setOverlayMode(isOverlayMode);
-  return isOverlayMode;
+
+  const win = ensureOverlayWindow();
+  win.setFocusable(params.editMode);
+  if (params.editMode) {
+    win.setIgnoreMouseEvents(false);
+    win.show();
+    win.focus();
+  } else {
+    win.setIgnoreMouseEvents(true, { forward: true });
+    win.showInactive();
+  }
 }
 
 function handleWindowControl(action: 'minimize' | 'maximize' | 'close'): void {
@@ -158,16 +210,7 @@ function handleWindowControl(action: 'minimize' | 'maximize' | 'close'): void {
   }
 }
 
-function resolveDistDir(): string {
-  const unpackedDist = path.join(process.resourcesPath, 'app.asar.unpacked', 'dist');
-  if (app.isPackaged && fs.existsSync(path.join(unpackedDist, 'index.html'))) {
-    return unpackedDist;
-  }
-  return path.resolve(__dirname, '../../dist');
-}
-
 app.whenReady().then(async () => {
-  // Strip application menu globally so Alt never invokes File/Edit/View
   Menu.setApplicationMenu(null);
 
   const userDataEnv = path.join(app.getPath('userData'), '.env');
@@ -186,8 +229,18 @@ app.whenReady().then(async () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(channel, payload);
       }
+      if (overlayWindow && !overlayWindow.isDestroyed()) {
+        overlayWindow.webContents.send(channel, payload);
+      }
     },
-    onToggleOverlay: () => toggleOverlayMode(),
+    onToggleOverlay: () => {
+      overlayEditMode = !overlayEditMode;
+      syncOverlayWindowVisibility({ shouldShow: overlayEditMode, editMode: overlayEditMode });
+      return overlayEditMode;
+    },
+    onSyncOverlayWindow: (shouldShow, editMode) => {
+      syncOverlayWindowVisibility({ shouldShow, editMode });
+    },
     onWindowControl: (action) => handleWindowControl(action),
     onRestartApp: () => {
       app.relaunch();
@@ -202,15 +255,19 @@ app.whenReady().then(async () => {
 
   await orchestrator.start();
 
-  mainWindow = createWindow(false);
+  mainWindow = createMainWindow();
 
+  // Ctrl+Shift+O toggles interactive Overlay Layout Edit Mode (drag & position all 5 HUD widgets)
   globalShortcut.register('CommandOrControl+Shift+O', () => {
-    toggleOverlayMode();
+    void orchestrator?.handleCommand({
+      type: 'set-overlay-edit-mode',
+      enabled: !overlayEditMode,
+    });
   });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createWindow(isOverlayMode);
+      mainWindow = createMainWindow();
     }
   });
 });

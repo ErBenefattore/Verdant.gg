@@ -7,6 +7,7 @@ import {
   type ConnectionStatus,
   type LiveChatMessage,
   type LiveGameState,
+  type LiveOverlayTelemetry,
   type RiotProfileState,
   type RuneBuildState,
   type UserSettings,
@@ -62,11 +63,23 @@ const INITIAL_PROFILE: RiotProfileState = {
   lastUpdatedAt: null,
 };
 
+const INITIAL_OVERLAY_TELEMETRY: LiveOverlayTelemetry = {
+  tabHeld: false,
+  editMode: false,
+  campTimers: [],
+  teamGold: { allyTotal: 0, enemyTotal: 0, diff: 0, rows: [] },
+  activeBuffs: [],
+  damageTaken: { physical: 0, magic: 0, trueDmg: 0 },
+  damageDealt: { physical: 0, magic: 0, trueDmg: 0 },
+  allyUltTimers: [],
+};
+
 export interface VerdantClientState {
   status: ConnectionStatus;
   champSelect: ChampSelectState | null;
   runeBuild: RuneBuildState | null;
   liveGame: LiveGameState | null;
+  overlayTelemetry: LiveOverlayTelemetry;
   coachInsight: CoachInsight | null;
   liveChat: LiveChatMessage[];
   profile: RiotProfileState;
@@ -83,6 +96,9 @@ export function useVerdantState(): VerdantClientState {
   const [champSelect, setChampSelect] = useState<ChampSelectState | null>(null);
   const [runeBuild, setRuneBuild] = useState<RuneBuildState | null>(null);
   const [liveGame, setLiveGame] = useState<LiveGameState | null>(null);
+  const [overlayTelemetry, setOverlayTelemetry] = useState<LiveOverlayTelemetry>(
+    INITIAL_OVERLAY_TELEMETRY
+  );
   const [coachInsight, setCoachInsight] = useState<CoachInsight | null>(null);
   const [liveChat, setLiveChat] = useState<LiveChatMessage[]>([]);
   const [profile, setProfile] = useState<RiotProfileState>(INITIAL_PROFILE);
@@ -96,6 +112,7 @@ export function useVerdantState(): VerdantClientState {
     setChampSelect(snap.champSelect);
     setRuneBuild(snap.runeBuild);
     setLiveGame(snap.liveGame);
+    if (snap.overlayTelemetry) setOverlayTelemetry(snap.overlayTelemetry);
     setCoachInsight(snap.coachInsight);
     setLiveChat(snap.liveChat ?? []);
     if (snap.profile) setProfile(snap.profile);
@@ -112,6 +129,7 @@ export function useVerdantState(): VerdantClientState {
         api.onChampSelectUpdate((c) => setChampSelect(c)),
         api.onRuneBuildState((r) => setRuneBuild(r)),
         api.onGameStateUpdate((g) => setLiveGame(g)),
+        api.onOverlayTelemetryUpdate((t) => setOverlayTelemetry(t)),
         api.onCoachInsight((i) => setCoachInsight(i)),
         api.onLiveChatUpdate((msgs) => setLiveChat(msgs)),
         api.onProfileUpdate((p) => setProfile(p)),
@@ -154,6 +172,9 @@ export function useVerdantState(): VerdantClientState {
               break;
             case IPC_CHANNELS.GAME_STATE_UPDATE:
               setLiveGame(msg.payload as LiveGameState | null);
+              break;
+            case IPC_CHANNELS.OVERLAY_TELEMETRY_UPDATE:
+              setOverlayTelemetry(msg.payload as LiveOverlayTelemetry);
               break;
             case IPC_CHANNELS.COACH_INSIGHT:
               setCoachInsight(msg.payload as CoachInsight | null);
@@ -212,6 +233,7 @@ export function useVerdantState(): VerdantClientState {
     champSelect,
     runeBuild,
     liveGame,
+    overlayTelemetry,
     coachInsight,
     liveChat,
     profile,

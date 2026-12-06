@@ -4,7 +4,10 @@ import {
   Copy,
   Cpu,
   KeyRound,
+  Layers,
+  Move,
   QrCode,
+  RotateCcw,
   RotateCw,
   Smartphone,
   X,
@@ -144,6 +147,117 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           >
             <X className="h-4 w-4" />
           </button>
+        </div>
+
+        {/* Reworked In-Game HUD Overlay Settings */}
+        <div className="v-card p-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-v-text">
+              <Layers className="h-4 w-4 text-v-accent" />
+              In-Game HUD Overlay
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  onDispatch({ type: 'set-overlay-edit-mode', enabled: true });
+                  onClose();
+                }}
+                className="v-btn-accent py-1 px-2.5 text-[11px]"
+              >
+                <Move className="h-3 w-3" />
+                Edit Layout (Ctrl+Shift+O)
+              </button>
+              <button
+                type="button"
+                onClick={() => onDispatch({ type: 'reset-overlay-positions' })}
+                className="v-btn-ghost py-1 px-2 text-[11px]"
+                title="Reset all overlay widget positions"
+              >
+                <RotateCcw className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            {(
+              [
+                {
+                  key: 'enabled',
+                  label: 'Enable Transparent In-Game Overlay',
+                  desc: 'Auto-launches click-through overlay when a League match starts',
+                },
+                {
+                  key: 'mapTimers',
+                  label: 'Map Timers (Always on Minimap)',
+                  desc: 'Clean respawn numbers directly over every jungle camp on the minimap',
+                },
+                {
+                  key: 'teamGoldTracker',
+                  label: 'Team Gold Tracker (TAB Only · Movable)',
+                  desc: 'Shows lane-by-lane & total item gold diff only while holding TAB',
+                },
+                {
+                  key: 'monsterBuffTimer',
+                  label: 'Baron & Elder Buff Timer (Auto-Active)',
+                  desc: 'Only appears while a team holds Baron/Elder; dimmed when not holding TAB',
+                },
+                {
+                  key: 'damageTracker',
+                  label: 'Damage Tracker (TAB Only · Movable)',
+                  desc: 'Physical / Magic / True damage taken & dealt, visible only while holding TAB',
+                },
+                {
+                  key: 'ultimateTimers',
+                  label: 'Ally Ultimate Timers (Movable)',
+                  desc: 'Countdown seconds or ready indicator over ally champion portraits',
+                },
+              ] as const
+            ).map((item) => (
+              <label
+                key={item.key}
+                className="flex items-center justify-between gap-3 rounded bg-v-panel border border-v-border px-3 py-2 cursor-pointer"
+              >
+                <div>
+                  <div className="text-xs font-medium text-v-text">{item.label}</div>
+                  <div className="text-[10px] text-v-muted">{item.desc}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.overlay[item.key]}
+                  onChange={(e) =>
+                    onDispatch({
+                      type: 'update-overlay-settings',
+                      patch: { [item.key]: e.target.checked },
+                    })
+                  }
+                  className="h-4 w-4 accent-[#14B8A6] cursor-pointer shrink-0"
+                />
+              </label>
+            ))}
+          </div>
+
+          {/* Minimap Size Calibration */}
+          <div className="rounded bg-v-panel border border-v-border px-3 py-2 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-v-muted">Minimap Timer Box Size</span>
+              <span className="font-mono text-v-accent">{settings.overlay.minimapSizePx}px</span>
+            </div>
+            <input
+              type="range"
+              min={170}
+              max={360}
+              step={5}
+              value={settings.overlay.minimapSizePx}
+              onChange={(e) =>
+                onDispatch({
+                  type: 'update-overlay-settings',
+                  patch: { minimapSizePx: Number(e.target.value) },
+                })
+              }
+              className="w-full accent-[#14B8A6]"
+            />
+          </div>
         </div>
 
         {/* GPU Hardware Acceleration Option */}

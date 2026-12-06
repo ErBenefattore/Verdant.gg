@@ -242,6 +242,89 @@ export interface DynamicBuildRecommendation {
   counterTags: string[];
 }
 
+export interface OverlayWidgetPosition {
+  x: number; // percentage 0-100 of screen width
+  y: number; // percentage 0-100 of screen height
+}
+
+export interface OverlaySettings {
+  enabled: boolean;
+  mapTimers: boolean;
+  minimapSide: 'right' | 'left';
+  minimapSizePx: number; // default 245px (matches 1080p standard LoL minimap)
+  teamGoldTracker: boolean;
+  monsterBuffTimer: boolean;
+  damageTracker: boolean;
+  ultimateTimers: boolean;
+  positions: {
+    mapTimers: OverlayWidgetPosition;
+    teamGoldTracker: OverlayWidgetPosition;
+    monsterBuffTimer: OverlayWidgetPosition;
+    damageTracker: OverlayWidgetPosition;
+    ultimateTimers: OverlayWidgetPosition;
+  };
+}
+
+export interface JungleCampTimer {
+  id: string;
+  label: string;
+  xPct: number; // 0-100 on minimap
+  yPct: number; // 0-100 on minimap
+  remainingSec: number; // 0 when alive/unknown
+  respawnAtSec: number;
+}
+
+export interface TeamGoldMatchupRow {
+  role: Role;
+  allyChampionName: string;
+  allyChampionKey: string;
+  allyGold: number;
+  enemyChampionName: string;
+  enemyChampionKey: string;
+  enemyGold: number;
+  diff: number; // positive = ally ahead, negative = enemy ahead
+}
+
+export interface ActiveMonsterBuff {
+  type: 'baron' | 'elder';
+  team: 'ORDER' | 'CHAOS';
+  remainingSec: number;
+  holders: Array<{ championName: string; championKey: string }>;
+}
+
+export interface DamageBreakdown {
+  physical: number;
+  magic: number;
+  trueDmg: number;
+}
+
+export interface AllyUltTimer {
+  summonerName: string;
+  championName: string;
+  championKey: string;
+  level: number;
+  isDead: boolean;
+  respawnSec: number;
+  ultRemainingSec: number; // 0 = ready
+  hpPct: number;
+  resourcePct: number;
+}
+
+export interface LiveOverlayTelemetry {
+  tabHeld: boolean;
+  editMode: boolean;
+  campTimers: JungleCampTimer[];
+  teamGold: {
+    allyTotal: number;
+    enemyTotal: number;
+    diff: number;
+    rows: TeamGoldMatchupRow[];
+  };
+  activeBuffs: ActiveMonsterBuff[];
+  damageTaken: DamageBreakdown;
+  damageDealt: DamageBreakdown;
+  allyUltTimers: AllyUltTimer[];
+}
 export interface GoldBreakpoint {
   label: string;
   targetGold: number;
@@ -521,6 +604,7 @@ export interface UserSettings {
   preferredFlashSlot: 'D' | 'F';
   geminiEnabled: boolean;
   geminiModelPreference: GeminiModelPreference;
+  overlay: OverlaySettings;
   mobilePort: number;
   geminiApiKey: string;
   riotApiKey: string;
@@ -536,6 +620,7 @@ export interface VerdantSnapshot {
   champSelect: ChampSelectState | null;
   runeBuild: RuneBuildState | null;
   liveGame: LiveGameState | null;
+  overlayTelemetry: LiveOverlayTelemetry;
   coachInsight: CoachInsight | null;
   liveChat: LiveChatMessage[];
   profile: RiotProfileState;
@@ -550,6 +635,15 @@ export type ClientCommand =
   | { type: 'push-now' }
   | { type: 'champ-select-action'; actionType: 'hover' | 'pick' | 'ban'; championId: number }
   | { type: 'toggle-overlay' }
+  | { type: 'set-overlay-edit-mode'; enabled: boolean }
+  | { type: 'update-overlay-settings'; patch: Partial<OverlaySettings> }
+  | {
+      type: 'set-overlay-widget-pos';
+      widget: keyof OverlaySettings['positions'];
+      x: number;
+      y: number;
+    }
+  | { type: 'reset-overlay-positions' }
   | { type: 'update-settings'; patch: Partial<UserSettings> }
   | { type: 'request-coach-refresh' }
   | { type: 'live-chat-ask'; message: string }
@@ -576,6 +670,24 @@ export type ClientCommand =
       enemyName?: string;
     };
 
+export const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
+  enabled: true,
+  mapTimers: true,
+  minimapSide: 'right',
+  minimapSizePx: 245,
+  teamGoldTracker: true,
+  monsterBuffTimer: true,
+  damageTracker: true,
+  ultimateTimers: true,
+  positions: {
+    mapTimers: { x: 86, y: 76 },
+    teamGoldTracker: { x: 38, y: 18 },
+    monsterBuffTimer: { x: 38, y: 4 },
+    damageTracker: { x: 74, y: 40 },
+    ultimateTimers: { x: 72, y: 66 },
+  },
+};
+
 export const DEFAULT_SETTINGS: UserSettings = {
   hardwareAcceleration: true,
   autoPushRunes: true,
@@ -584,6 +696,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   preferredFlashSlot: 'F',
   geminiEnabled: true,
   geminiModelPreference: 'auto',
+  overlay: DEFAULT_OVERLAY_SETTINGS,
   mobilePort: 3847,
   geminiApiKey: '',
   riotApiKey: '',

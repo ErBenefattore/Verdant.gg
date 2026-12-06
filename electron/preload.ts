@@ -7,6 +7,7 @@ import type {
   ConnectionStatus,
   LiveChatMessage,
   LiveGameState,
+  LiveOverlayTelemetry,
   RiotProfileState,
   RuneBuildState,
   UserSettings,
@@ -34,6 +35,8 @@ const verdantAPI: VerdantBridgeAPI = {
     createListener<RuneBuildState | null>(IPC_CHANNELS.RUNE_BUILD_STATE, cb),
   onGameStateUpdate: (cb) =>
     createListener<LiveGameState | null>(IPC_CHANNELS.GAME_STATE_UPDATE, cb),
+  onOverlayTelemetryUpdate: (cb) =>
+    createListener<LiveOverlayTelemetry>(IPC_CHANNELS.OVERLAY_TELEMETRY_UPDATE, cb),
   onCoachInsight: (cb) => createListener<CoachInsight | null>(IPC_CHANNELS.COACH_INSIGHT, cb),
   onLiveChatUpdate: (cb) => createListener<LiveChatMessage[]>(IPC_CHANNELS.LIVE_CHAT_UPDATE, cb),
   onProfileUpdate: (cb) => createListener<RiotProfileState>(IPC_CHANNELS.PROFILE_UPDATE, cb),
