@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 import type {
   ChampSelectState,
   CoachInsight,
+  GeminiModelPreference,
   GroundingSource,
   LiveChatMessage,
   LiveGameState,
@@ -15,7 +16,9 @@ import type { DataDragonService } from '../services/ddragon';
 import type { GeminiVoteAdjustment } from './champSelectVoter';
 
 const DEFAULT_MODEL = 'gemini-4-hydrogen';
-const COOLDOWN_MS = 25_000;
+const HIGH_QUOTA_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+const FULL_CASCADE = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+const COOLDOWN_MS = 12_000;
 
 interface GeminiChampSelectResponse {
   headline: string;
@@ -120,15 +123,22 @@ function parseJsonSafe<T>(raw: string): T | null {
 
 export class GeminiCoachService {
   private apiKey: string;
-  private readonly model: string;
+  private modelPreference: GeminiModelPreference;
+  private lastUsedModel: string = DEFAULT_MODEL;
   private client: GoogleGenAI | null = null;
   private lastCallAt = 0;
   private lastError: string | null = null;
   private inFlight = false;
+  // Track per-model temporary cooldowns when a specific model hits 429 so we seamlessly route around it
+  private modelCooldownUntil = new Map<string, number>();
 
-  constructor(initialApiKey = '') {
+  constructor(initialApiKey = '', initialPreference: GeminiModelPreference = 'auto') {
     this.apiKey = (initialApiKey || process.env.GEMINI_API_KEY || '').trim();
-    this.model = (process.env.GEMINI_MODEL ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+    const envModel = (process.env.GEMINI_MODEL ?? '').trim() as GeminiModelPreference;
+    this.modelPreference =
+      envModel && ['auto', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'].includes(envModel)
+        ? envModel
+        : initialPreference;
     if (this.apiKey) {
       this.client = new GoogleGenAI({ apiKey: this.apiKey });
     }
@@ -140,6 +150,11 @@ export class GeminiCoachService {
     this.apiKey = nextKey;
     this.client = this.apiKey ? new GoogleGenAI({ apiKey: this.apiKey }) : null;
     this.lastError = null;
+    this.modelCooldownUntil.clear();
+  }
+
+  public setModelPreference(pref: GeminiModelPreference): void {
+    this.modelPreference = pref;
   }
 
   public isConfigured(): boolean {
@@ -147,7 +162,85 @@ export class GeminiCoachService {
   }
 
   public getModel(): string {
-    return this.model;
+    return this.modelPreference === 'auto'
+      ? `Auto (${this.lastUsedModel})`
+      : this.modelPreference;
+  }
+
+  /**
+   * Smart model cascade: tries the preferred/strongest available model first,
+   * and if a model hits 429 / quota limit, seamlessly fails over to the next
+   * high-quota Gemini model without interrupting the user.
+   */
+  private async runInteraction(params: {
+    task: 'heavy' | 'fast';
+    systemInstruction: string;
+    input: string;
+    schema: Record<string, unknown>;
+    useGoogleSearch: boolean;
+  }): Promise<{ interaction: unknown; modelUsed: string } | null> {
+    if (!this.client) return null;
+
+    const now = Date.now();
+    let candidates: string[];
+    if (this.modelPreference !== 'auto') {
+      // User pinned a specific model, still keep high-quota models as emergency 429 backup
+      candidates = [
+        this.modelPreference,
+        ...FULL_CASCADE.filter((m) => m !== this.modelPreference),
+      ];
+    } else if (params.task === 'fast') {
+      // 1-minute live updates: start with ultra-high-quota Flash-Lite models so you never feel a limit
+      candidates = [...HIGH_QUOTA_MODELS, DEFAULT_MODEL];
+    } else {
+      // Draft, Tier List, Macro Coach, On-Demand Chat: start with frontier Gemini 4 Hydrogen, auto-failover on 429
+      candidates = [...FULL_CASCADE];
+    }
+
+    // Prefer models not currently in 429 cooldown
+    const ready = candidates.filter((m) => (this.modelCooldownUntil.get(m) ?? 0) <= now);
+    const ordered = ready.length > 0 ? ready : candidates;
+
+    for (const model of ordered) {
+      const attempts = params.useGoogleSearch ? [true, false] : [false];
+      for (const withSearch of attempts) {
+        try {
+          const interaction = await this.client.interactions.create({
+            model,
+            store: false,
+            ...(withSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
+            system_instruction: params.systemInstruction,
+            input: params.input,
+            response_mime_type: 'application/json',
+            response_format: params.schema,
+          });
+          this.lastUsedModel = model;
+          this.lastError = null;
+          return { interaction, modelUsed: model };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isRateLimit =
+            msg.includes('429') ||
+            msg.includes('RESOURCE_EXHAUSTED') ||
+            msg.toLowerCase().includes('quota');
+          if (isRateLimit) {
+            // If Google Search grounding itself triggered the quota error, retry same model without search;
+            // otherwise cool down this model for 65s and move to the next model in the cascade!
+            if (withSearch) {
+              continue;
+            }
+            this.modelCooldownUntil.set(model, Date.now() + 65_000);
+            break;
+          }
+          // Non-rate-limit error (e.g. model unavailable): try next model
+          this.lastError = msg.slice(0, 120);
+          break;
+        }
+      }
+    }
+
+    this.lastError = 'All Gemini models temporarily rate-limited — local fallback active';
+    return null;
   }
 
   public getLastError(): string | null {
@@ -221,20 +314,20 @@ export class GeminiCoachService {
         required: ['headline', 'summary', 'keyPoints', 'recommendations'],
       };
 
-      const interaction = await this.client!.interactions.create({
-        model: this.model,
-        store: false,
-        tools: [{ type: 'google_search' }],
-        system_instruction: `You are Verdant.gg, an elite Challenger League of Legends AI Draft Coach.
+      const res = await this.runInteraction({
+        task: 'heavy',
+        useGoogleSearch: true,
+        systemInstruction: `You are Verdant.gg, an elite Challenger League of Legends AI Draft Coach.
 CRITICAL RULES:
 1. ALWAYS use Google Search to check CURRENT League of Legends Patch ${patch} statistics (u.gg, lolalytics, op.gg, latest patch notes, and recent community/pro meta reports).
 2. NEVER use outdated seasons, removed items, or old patch metas. Only cite current Patch ${patch} data.
 3. Recommend the 6–8 strongest meta champions across the ENTIRE League roster for the player's role (do NOT restrict to a small pool), excluding banned/picked champs.
 4. Return score deltas between -1.0 and +1.5, current patch win rate %, and crisp, data-backed reasoning.`,
         input: `Analyze this live Champ Select draft for Patch ${patch} and return JSON:\n${JSON.stringify(promptPayload)}`,
-        response_mime_type: 'application/json',
-        response_format: schema,
+        schema,
       });
+      if (!res) return null;
+      const { interaction, modelUsed } = res;
 
       const rawText = extractInteractionText(interaction);
       if (!rawText) return null;
@@ -265,7 +358,7 @@ CRITICAL RULES:
           headline: parsed.headline || `Patch ${patch} Meta Draft Analysis`,
           summary: parsed.summary || 'Evaluated live patch meta, matchups, and team synergy.',
           keyPoints: (parsed.keyPoints ?? []).slice(0, 4),
-          modelUsed: this.model,
+          modelUsed,
           groundingSources,
         },
       };
@@ -336,17 +429,17 @@ CRITICAL RULES:
         required: ['headline', 'summary', 'keyPoints'],
       };
 
-      const interaction = await this.client!.interactions.create({
-        model: this.model,
-        store: false,
-        tools: [{ type: 'google_search' }],
-        system_instruction: `You are Verdant.gg, a live League of Legends itemization & macro coach for Patch ${patch}.
+      const res = await this.runInteraction({
+        task: 'heavy',
+        useGoogleSearch: true,
+        systemInstruction: `You are Verdant.gg, a live League of Legends itemization & macro coach for Patch ${patch}.
 Use Google Search to verify current Patch ${patch} optimal builds and item stats for ${live.activePlayer.championName} (never suggest removed or outdated items).
 Give one crisp next-buy / situational pivot call and 2-3 high-impact tactical bullets for the current gold and enemy threats.`,
         input: JSON.stringify(promptPayload),
-        response_mime_type: 'application/json',
-        response_format: schema,
+        schema,
       });
+      if (!res) return null;
+      const { interaction, modelUsed } = res;
 
       const rawText = extractInteractionText(interaction);
       if (!rawText) return null;
@@ -364,7 +457,7 @@ Give one crisp next-buy / situational pivot call and 2-3 high-impact tactical bu
         summary: parsed.summary || live.nextRecallPlan.subtext,
         keyPoints: (parsed.keyPoints ?? []).slice(0, 4),
         recommendedPivot: parsed.recommendedPivot,
-        modelUsed: this.model,
+        modelUsed,
         groundingSources,
       };
     } catch (err) {
@@ -414,18 +507,18 @@ Give one crisp next-buy / situational pivot call and 2-3 high-impact tactical bu
         required: ['entries'],
       };
 
-      const interaction = await this.client.interactions.create({
-        model: this.model,
-        store: false,
-        tools: [{ type: 'google_search' }],
-        system_instruction: `You are Verdant.gg's Meta Analytics Engine.
+      const res = await this.runInteraction({
+        task: 'heavy',
+        useGoogleSearch: true,
+        systemInstruction: `You are Verdant.gg's Meta Analytics Engine.
 Search live League of Legends Patch ${patch} statistics (u.gg, lolalytics, op.gg) for ${role} in ${elo} rank.
 Return the top 15 champions for ${role} strictly on Patch ${patch} (no outdated patches).
 Valid tiers: "S+", "S", "A", "B", "C". Valid trends: "up", "stable", "down".`,
         input: `Fetch current Patch ${patch} ${role} tier list for ${elo} with win rate, pick rate, ban rate, top 3 counters, and 1-sentence meta note.`,
-        response_mime_type: 'application/json',
-        response_format: schema,
+        schema,
       });
+      if (!res) return null;
+      const { interaction } = res;
 
       const rawText = extractInteractionText(interaction);
       if (!rawText) return null;
@@ -515,11 +608,10 @@ Valid tiers: "S+", "S", "A", "B", "C". Valid trends: "up", "stable", "down".`,
           ],
         };
 
-        const interaction = await this.client.interactions.create({
-          model: this.model,
-          store: false,
-          tools: [{ type: 'google_search' }],
-          system_instruction: `You are Verdant.gg's AI Macro Coach (like iTero Macro Coach).
+        const res = await this.runInteraction({
+          task: 'heavy',
+          useGoogleSearch: true,
+          systemInstruction: `You are Verdant.gg's AI Macro Coach (like iTero Macro Coach).
 Search current Patch ${patch} optimal itemization and lane benchmarks for ${match.championName} (${match.role})${match.opponentChampionName ? ` vs ${match.opponentChampionName}` : ''}.
 Score each pillar strictly from 0.1 to 5.0 and give concise, brutally honest, high-Elo coaching feedback.`,
           input: JSON.stringify({
@@ -537,9 +629,9 @@ Score each pillar strictly from 0.1 to 5.0 and give concise, brutally honest, hi
             killParticipationPct: match.killParticipation,
             items: itemNames,
           }),
-          response_mime_type: 'application/json',
-          response_format: schema,
+          schema,
         });
+        const interaction = res?.interaction;
 
         const rawText = extractInteractionText(interaction);
         const parsed = rawText ? parseJsonSafe<Partial<MacroReviewReport>>(rawText) : null;
@@ -662,17 +754,16 @@ Score each pillar strictly from 0.1 to 5.0 and give concise, brutally honest, hi
           ],
         };
 
-        const interaction = await this.client.interactions.create({
-          model: this.model,
-          store: false,
-          tools: [{ type: 'google_search' }],
-          system_instruction: `You are Verdant.gg's Live Patch Meta Analyst.
+        const res = await this.runInteraction({
+          task: 'heavy',
+          useGoogleSearch: true,
+          systemInstruction: `You are Verdant.gg's Live Patch Meta Analyst.
 ALWAYS search Google for the LATEST League of Legends Patch ${patch} statistics, pro builds, and community/Reddit meta reports for ${resolvedName} (${role})${enemyName ? ` vs ${enemyName}` : ''}.
 Never reference outdated seasons or removed items. Be concise and concrete.`,
           input: `Give the Patch ${patch} meta breakdown for ${resolvedName} in ${role}${enemyName ? ` specifically against ${enemyName}` : ''}.`,
-          response_mime_type: 'application/json',
-          response_format: schema,
+          schema,
         });
+        const interaction = res?.interaction;
 
         const rawText = extractInteractionText(interaction);
         const parsed = rawText ? parseJsonSafe<Partial<MetaExplorerResult>>(rawText) : null;
@@ -747,11 +838,11 @@ Never reference outdated seasons or removed items. Be concise and concrete.`,
           required: ['text', 'bullets'],
         };
 
-        const interaction = await this.client.interactions.create({
-          model: this.model,
-          store: false,
-          tools: [{ type: 'google_search' }],
-          system_instruction: `You are Verdant.gg's real-time in-game League of Legends coach (Patch ${patch}).
+        const res = await this.runInteraction({
+          task: 'fast',
+          // Run web search every 5 minutes during match; use ultra-fast live-telemetry calls on intermediate minutes
+          useGoogleSearch: mins % 5 === 0,
+          systemInstruction: `You are Verdant.gg's real-time in-game League of Legends coach (Patch ${patch}).
 Give a crisp 1-minute live update (1 short sentence + 2 concise tactical bullets) covering recall/item timing, objective setup, and the biggest threat right now. Never mention outdated items or old patches.`,
           input: JSON.stringify({
             minute: mins,
@@ -774,9 +865,9 @@ Give a crisp 1-minute live update (1 short sentence + 2 concise tactical bullets
               ? `${topThreat.championName} (${topThreat.kills}/${topThreat.deaths}/${topThreat.assists}, items: ${topThreat.items.map((i) => i.name).join(', ')})`
               : 'None',
           }),
-          response_mime_type: 'application/json',
-          response_format: schema,
+          schema,
         });
+        const interaction = res?.interaction;
 
         const rawText = extractInteractionText(interaction);
         const parsed = rawText ? parseJsonSafe<{ text: string; bullets?: string[] }>(rawText) : null;
@@ -875,16 +966,15 @@ Give a crisp 1-minute live update (1 short sentence + 2 concise tactical bullets
           .map((m) => `${m.sender.toUpperCase()}: ${m.text}`)
           .join('\n');
 
-        const interaction = await this.client.interactions.create({
-          model: this.model,
-          store: false,
-          tools: [{ type: 'google_search' }],
-          system_instruction: `You are Verdant.gg's Live In-Game Coach chatbot for League of Legends Patch ${patch}.
+        const res = await this.runInteraction({
+          task: 'heavy',
+          useGoogleSearch: true,
+          systemInstruction: `You are Verdant.gg's Live In-Game Coach chatbot for League of Legends Patch ${patch}.
 Answer the player's question directly, concisely, and accurately using the live game state AND Google Search for current Patch ${patch} stats/interactions. Never cite outdated patches or removed items.`,
           input: `LIVE STATE:\n${JSON.stringify(context)}\n\nRECENT CHAT:\n${historyLines}\n\nPLAYER QUESTION: ${question}`,
-          response_mime_type: 'application/json',
-          response_format: schema,
+          schema,
         });
+        const interaction = res?.interaction;
 
         const rawText = extractInteractionText(interaction);
         const parsed = rawText ? parseJsonSafe<{ text: string; bullets?: string[] }>(rawText) : null;

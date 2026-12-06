@@ -507,6 +507,12 @@ export interface DraftSimResult {
   insight: CoachInsight | null;
 }
 
+export type GeminiModelPreference =
+  | 'auto'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-3.1-flash-lite';
+
 export interface UserSettings {
   hardwareAcceleration: boolean;
   autoPushRunes: boolean;
@@ -514,6 +520,7 @@ export interface UserSettings {
   autoPushItemSet: boolean;
   preferredFlashSlot: 'D' | 'F';
   geminiEnabled: boolean;
+  geminiModelPreference: GeminiModelPreference;
   mobilePort: number;
   geminiApiKey: string;
   riotApiKey: string;
@@ -576,6 +583,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   autoPushItemSet: true,
   preferredFlashSlot: 'F',
   geminiEnabled: true,
+  geminiModelPreference: 'auto',
   mobilePort: 3847,
   geminiApiKey: '',
   riotApiKey: '',

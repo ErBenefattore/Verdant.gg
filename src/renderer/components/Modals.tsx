@@ -229,6 +229,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label className="text-[11px] text-v-muted">Gemini Model Routing</label>
+              <span className="font-mono text-[10px] text-v-muted">{status.geminiModel}</span>
+            </div>
+            <select
+              value={settings.geminiModelPreference}
+              onChange={(e) =>
+                onDispatch({
+                  type: 'update-settings',
+                  patch: {
+                    geminiModelPreference: e.target.value as UserSettings['geminiModelPreference'],
+                  },
+                })
+              }
+              className="v-input w-full"
+            >
+              <option value="auto">
+                Auto Smart Cascade (Recommended — Best Quality + Zero-Limit Failover)
+              </option>
+              <option value="gemini-4-hydrogen">
+                Gemini 4 Hydrogen (Frontier Quality)
+              </option>
+              <option value="gemini-3.5-flash-lite">
+                Gemini 3.5 Flash-Lite (Fastest & Highest Free Quota)
+              </option>
+              <option value="gemini-3.1-flash-lite">
+                Gemini 3.1 Flash-Lite (Ultra-Light High Quota)
+              </option>
+            </select>
+          </div>
+
           <div className="flex justify-end">
             <button type="submit" className="v-btn-accent">
               {savedNotice ? <Check className="h-3.5 w-3.5" /> : null}

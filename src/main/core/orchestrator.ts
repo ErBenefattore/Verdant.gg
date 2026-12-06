@@ -141,7 +141,10 @@ export class VerdantOrchestrator {
     this.ddragon = new DataDragonService(this.userDataPath);
     this.lcu = new LcuClientService(this.userDataPath);
     this.liveClient = new LiveClientService();
-    this.gemini = new GeminiCoachService(this.settings.geminiApiKey);
+    this.gemini = new GeminiCoachService(
+      this.settings.geminiApiKey,
+      this.settings.geminiModelPreference
+    );
     this.riotProfile = new RiotProfileService(this.lcu, this.ddragon, this.settings.riotApiKey);
 
     this.mobileBridge = new MobileBridgeServer({
@@ -960,6 +963,9 @@ export class VerdantOrchestrator {
           this.saveSettings();
           if (typeof command.patch.geminiApiKey === 'string') {
             this.gemini.setApiKey(command.patch.geminiApiKey);
+          }
+          if (command.patch.geminiModelPreference) {
+            this.gemini.setModelPreference(command.patch.geminiModelPreference);
           }
           if (typeof command.patch.riotApiKey === 'string') {
             this.riotProfile.setRiotApiKey(command.patch.riotApiKey);
